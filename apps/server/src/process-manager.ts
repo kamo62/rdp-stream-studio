@@ -1,16 +1,25 @@
-import { spawn, type Subprocess } from "bun";
+import { spawn as spawnManaged, type Subprocess } from "bun";
+import { spawn as spawnChildProcess } from "node:child_process";
+import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import {
   buildSafeStreamDestination,
-  parseRdpConfig,
   parseMusicSource,
+  parseRemoteSourceConfig,
   parseStreamConfig,
   redactSecrets,
   type MusicSource,
-  type RdpConfig,
+  type RemoteSourceConfig,
   type SessionState,
   type StreamConfig,
+  type VncConfig,
 } from "@rdp-stream-studio/shared";
-import { buildFfmpegArgs, buildFreeRdpArgs } from "./command-builder";
+import {
+  buildFfmpegArgs,
+  buildFreeRdpArgs,
+  buildTigerVncArgs,
+} from "./command-builder";
 import { resolveMusicSource } from "./music-source";
 import {
   createStreamRecoveryRecord,
@@ -26,6 +35,7 @@ type ManagedProcess = {
   name: string;
   process: Subprocess;
   secrets: string[];
+  cleanupPaths?: string[];
   intentionalStop?: boolean;
 };
 
@@ -57,6 +67,33 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function encodeVncPassword(password: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawnChildProcess("vncpasswd", ["-f"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(stdout));
+        return;
+      }
+
+      reject(
+        new Error(
+          `vncpasswd failed with code ${code}: ${Buffer.concat(stderr).toString("utf8").trim()}`,
+        ),
+      );
+    });
+    child.stdin.end(`${password}\n`);
+  });
+}
+
 export class StudioProcessManager {
   private readonly display = process.env.DISPLAY_ID ?? ":99";
   private readonly pulseSource =
@@ -76,7 +113,7 @@ export class StudioProcessManager {
   private streamStableTimer?: ReturnType<typeof setTimeout>;
   private streamStartPromise?: Promise<SessionState>;
   private autoRestartAttempts = 0;
-  private rdpConfig?: RdpConfig;
+  private sourceConfig?: RemoteSourceConfig;
   private streamConfig?: StreamConfig;
   private lastStreamRecord?: StreamRecoveryRecord;
   private rdpState: SessionState["rdp"] = "idle";
@@ -125,6 +162,8 @@ export class StudioProcessManager {
   getState(): SessionState {
     return {
       rdp: this.rdpState,
+      source: this.rdpState,
+      sourceType: this.sourceConfig?.type ?? this.lastStreamRecord?.source?.type,
       stream: this.streamState,
       safeDestination: this.streamState !== "idle" && this.streamConfig
         ? buildSafeStreamDestination(this.streamConfig)
@@ -135,20 +174,18 @@ export class StudioProcessManager {
   }
 
   async connect(input: unknown): Promise<SessionState> {
-    const config = parseRdpConfig(input);
+    const config = parseRemoteSourceConfig(input);
     this.resetAutoRestartBudget();
     this.clearStreamStableTimer();
-    this.rdpConfig = config;
+    this.sourceConfig = config;
     this.rdpState = "connecting";
     if (this.streamState === "failed") {
       this.streamState = "idle";
     }
-    this.log("Starting virtual RDP session.");
+    this.log(`Starting virtual ${config.type.toUpperCase()} source.`);
 
-    await this.stopProcess("xfreerdp", { intentional: true });
-    this.startProcess("xfreerdp", ["xfreerdp3", ...buildFreeRdpArgs(config)], [
-      config.password,
-    ]);
+    await this.stopProcess("remote-source", { intentional: true });
+    await this.startRemoteSource(config);
     this.rdpState = "connected";
     return this.getState();
   }
@@ -156,9 +193,10 @@ export class StudioProcessManager {
   async disconnect(): Promise<SessionState> {
     this.clearAutoRestartTimer();
     await this.stopStream();
-    await this.stopProcess("xfreerdp", { intentional: true });
+    await this.stopProcess("remote-source", { intentional: true });
+    this.sourceConfig = undefined;
     this.rdpState = "idle";
-    this.log("RDP session stopped.");
+    this.log("Remote source stopped.");
     return this.getState();
   }
 
@@ -188,8 +226,8 @@ export class StudioProcessManager {
     musicSource?: unknown,
     options: { autoRestart?: boolean } = {},
   ): Promise<SessionState> {
-    if (!this.rdpConfig) {
-      throw new Error("Connect to an RDP session before starting the stream.");
+    if (!this.sourceConfig) {
+      throw new Error("Connect to a remote source before starting the stream.");
     }
 
     if (!options.autoRestart) {
@@ -207,22 +245,25 @@ export class StudioProcessManager {
     this.streamConfig = stream;
     this.streamState = "starting";
     await this.stopProcess("ffmpeg", { intentional: true });
-    this.rememberStream("active", stream, parsedMusicSource, this.rdpConfig);
+    this.rememberStream("active", stream, parsedMusicSource, this.sourceConfig);
 
     const args = buildFfmpegArgs({
       display: this.display,
       pulseSource: this.pulseSource,
+      audioMode: this.sourceConfig.type === "vnc" ? "music-or-silence" : "pulse",
       musicInput,
       captureResolution: {
-        width: this.rdpConfig.width,
-        height: this.rdpConfig.height,
+        width: this.sourceConfig.width,
+        height: this.sourceConfig.height,
       },
       stream,
     });
-    this.startProcess("ffmpeg", ["ffmpeg", ...args], [
-      stream.streamKey,
-      ...(musicInput?.secrets ?? []),
-    ]);
+    this.startProcess(
+      "ffmpeg",
+      "ffmpeg",
+      ["ffmpeg", ...args],
+      [stream.streamKey, ...(musicInput?.secrets ?? [])],
+    );
     this.streamState = "live";
     this.scheduleStreamStableReset();
     this.log(`Streaming to ${buildSafeStreamDestination(stream)}.`);
@@ -245,22 +286,22 @@ export class StudioProcessManager {
     }
 
     if (this.rdpState !== "connected") {
-      const rdp = this.lastStreamRecord.rdp ?? this.rdpConfig;
-      if (!rdp) {
-        throw new Error("Saved stream cannot restart automatically without saved RDP details.");
+      const source = this.lastStreamRecord.source ?? this.sourceConfig;
+      if (!source) {
+        throw new Error("Saved stream cannot restart automatically without saved source details.");
       }
 
-      this.rdpConfig = rdp;
+      this.sourceConfig = source;
       this.rdpState = "connecting";
-      this.log(`Reconnecting saved RDP session ${rdp.host}:${rdp.port}.`);
-      await this.stopProcess("xfreerdp", { intentional: true });
-      this.startProcess("xfreerdp", ["xfreerdp3", ...buildFreeRdpArgs(rdp)], [
-        rdp.password,
-      ]);
+      this.log(
+        `Reconnecting saved ${source.type.toUpperCase()} source ${source.host}:${source.port}.`,
+      );
+      await this.stopProcess("remote-source", { intentional: true });
+      await this.startRemoteSource(source);
       this.rdpState = "connected";
       await delay(this.autoRestartRdpWarmupMs);
       if (this.rdpState !== "connected") {
-        throw new Error("Saved RDP session failed to reconnect.");
+        throw new Error("Saved remote source failed to reconnect.");
       }
     }
 
@@ -291,14 +332,61 @@ export class StudioProcessManager {
     this.log(message);
   }
 
-  private startProcess(name: string, command: string[], secrets: string[]): void {
+  private async createVncPasswordFile(config: VncConfig): Promise<string | undefined> {
+    if (!config.password) {
+      return undefined;
+    }
+
+    const dir = join(this.musicCacheDir, "vnc");
+    const path = join(dir, `${randomUUID()}.passwd`);
+    await mkdir(dir, { recursive: true });
+    const encodedPassword = await encodeVncPassword(config.password);
+    await writeFile(path, encodedPassword, { mode: 0o600 });
+    await chmod(path, 0o600);
+    return path;
+  }
+
+  private async startRemoteSource(config: RemoteSourceConfig): Promise<void> {
+    if (config.type === "rdp") {
+      this.startProcess(
+        "remote-source",
+        "xfreerdp",
+        ["xfreerdp3", ...buildFreeRdpArgs(config)],
+        [config.password],
+      );
+      return;
+    }
+
+    const passwordFile = await this.createVncPasswordFile(config);
+    this.startProcess(
+      "remote-source",
+      "xtigervncviewer",
+      [
+        "xtigervncviewer",
+        ...buildTigerVncArgs(config, {
+          display: this.display,
+          passwordFile,
+        }),
+      ],
+      [config.password ?? ""],
+      passwordFile ? [passwordFile] : [],
+    );
+  }
+
+  private startProcess(
+    key: string,
+    displayName: string,
+    command: string[],
+    secrets: string[],
+    cleanupPaths: string[] = [],
+  ): void {
     const [cmd, ...args] = command;
     if (!cmd) {
       throw new Error("Cannot start an empty command.");
     }
 
-    this.log(`Starting ${name}: ${redactSecrets(command.join(" "), secrets)}`);
-    const child = spawn({
+    this.log(`Starting ${displayName}: ${redactSecrets(command.join(" "), secrets)}`);
+    const child = spawnManaged({
       cmd: [cmd, ...args],
       stdout: "pipe",
       stderr: "pipe",
@@ -309,30 +397,48 @@ export class StudioProcessManager {
       },
     });
 
-    this.processes.set(name, { name, process: child, secrets });
-    this.captureOutput(name, child.stdout, secrets);
-    this.captureOutput(name, child.stderr, secrets);
+    this.processes.set(key, {
+      name: displayName,
+      process: child,
+      secrets,
+      cleanupPaths,
+    });
+    this.captureOutput(displayName, child.stdout, secrets);
+    this.captureOutput(displayName, child.stderr, secrets);
 
     void child.exited.then((code) => {
-      const managed = this.processes.get(name);
+      const managed = this.processes.get(key);
       if (managed?.process !== child) {
-        this.log(`${name} exited with code ${code} for a stale process.`);
+        this.log(`${displayName} exited with code ${code} for a stale process.`);
+        this.cleanupManagedProcess({
+          name: displayName,
+          process: child,
+          secrets,
+          cleanupPaths,
+        });
         return;
       }
       const intentionalStop =
         managed.intentionalStop ?? this.intentionallyStoppedProcesses.has(child);
-      this.log(`${name} exited with code ${code}.`);
-      this.processes.delete(name);
-      if (name === "xfreerdp" && this.rdpState !== "idle") {
+      this.log(`${displayName} exited with code ${code}.`);
+      this.processes.delete(key);
+      this.cleanupManagedProcess(managed);
+      if (key === "remote-source" && this.rdpState !== "idle") {
         this.rdpState = code === 0 ? "idle" : "failed";
         if (!intentionalStop && this.streamState !== "idle") {
-          this.handleUnexpectedRdpExit(code);
+          this.handleUnexpectedSourceExit(code);
         }
       }
-      if (name === "ffmpeg" && this.streamState !== "idle" && !intentionalStop) {
+      if (key === "ffmpeg" && this.streamState !== "idle" && !intentionalStop) {
         this.handleUnexpectedFfmpegExit(code);
       }
     });
+  }
+
+  private cleanupManagedProcess(managed: ManagedProcess): void {
+    for (const path of managed.cleanupPaths ?? []) {
+      void unlink(path).catch(() => undefined);
+    }
   }
 
   private async stopProcess(
@@ -350,6 +456,7 @@ export class StudioProcessManager {
     }
     managed.process.kill();
     await managed.process.exited.catch(() => undefined);
+    this.cleanupManagedProcess(managed);
     this.processes.delete(name);
   }
 
@@ -383,13 +490,13 @@ export class StudioProcessManager {
     status: StreamRecoveryStatus,
     stream: StreamConfig,
     musicSource: MusicSource,
-    rdp: RdpConfig,
+    source: RemoteSourceConfig,
   ): void {
     this.lastStreamRecord = createStreamRecoveryRecord({
       status,
       stream,
       musicSource,
-      rdp,
+      source,
     });
     this.saveLastStreamRecord();
   }
@@ -435,12 +542,13 @@ export class StudioProcessManager {
     this.scheduleAutoRestart(reason);
   }
 
-  private handleUnexpectedRdpExit(code: number | null): void {
+  private handleUnexpectedSourceExit(code: number | null): void {
     this.clearStreamStableTimer();
-    const reason = `RDP exited unexpectedly with code ${code}.`;
+    const sourceName = this.sourceConfig?.type.toUpperCase() ?? "remote source";
+    const reason = `${sourceName} exited unexpectedly with code ${code}.`;
     this.streamState = "failed";
     this.updateLastStreamRecord("interrupted", reason);
-    this.log("Stopping stream because the RDP session disconnected.");
+    this.log("Stopping stream because the remote source disconnected.");
     void this.stopProcess("ffmpeg", { intentional: true });
     this.scheduleAutoRestart(reason);
   }
@@ -456,8 +564,8 @@ export class StudioProcessManager {
     if (!this.lastStreamRecord || this.lastStreamRecord.status === "stopped") {
       return;
     }
-    if (!this.lastStreamRecord.rdp && !this.rdpConfig) {
-      this.log("Auto-restart skipped because no saved RDP details are available.");
+    if (!this.lastStreamRecord.source && !this.sourceConfig) {
+      this.log("Auto-restart skipped because no saved source details are available.");
       return;
     }
     if (this.autoRestartTimer) {

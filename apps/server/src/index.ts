@@ -80,14 +80,59 @@ async function staticResponse(pathname: string): Promise<Response> {
   );
 }
 
-function runtimeConfig(request: Request): { noVncUrl: string } {
+function readDefaultNumber(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function runtimeConfig(request: Request): {
+  noVncUrl: string;
+  sourceDefaults: {
+    rdp: {
+      host: string;
+      port: number;
+      domain: string;
+      username: string;
+      width: number;
+      height: number;
+    };
+    vnc: {
+      host: string;
+      port: number;
+      width: number;
+      height: number;
+      shared: boolean;
+      viewOnly: boolean;
+    };
+  };
+} {
+  const sourceDefaults = {
+    rdp: {
+      host: process.env.RDP_DEFAULT_HOST ?? "",
+      port: readDefaultNumber("RDP_DEFAULT_PORT", 3389),
+      domain: process.env.RDP_DEFAULT_DOMAIN ?? "",
+      username: process.env.RDP_DEFAULT_USERNAME ?? "",
+      width: readDefaultNumber("RDP_DEFAULT_WIDTH", 1920),
+      height: readDefaultNumber("RDP_DEFAULT_HEIGHT", 1080),
+    },
+    vnc: {
+      host: process.env.VNC_DEFAULT_HOST ?? "",
+      port: readDefaultNumber("VNC_DEFAULT_PORT", 5900),
+      width: readDefaultNumber("VNC_DEFAULT_WIDTH", 1920),
+      height: readDefaultNumber("VNC_DEFAULT_HEIGHT", 1080),
+      shared: process.env.VNC_DEFAULT_SHARED !== "false",
+      viewOnly: process.env.VNC_DEFAULT_VIEW_ONLY === "true",
+    },
+  };
+
   if (publicNoVncUrl) {
-    return { noVncUrl: publicNoVncUrl };
+    return { noVncUrl: publicNoVncUrl, sourceDefaults };
   }
 
   const url = new URL(request.url);
   return {
     noVncUrl: `${url.protocol}//${url.hostname}:6080/vnc.html?autoconnect=1&resize=scale&path=websockify`,
+    sourceDefaults,
   };
 }
 

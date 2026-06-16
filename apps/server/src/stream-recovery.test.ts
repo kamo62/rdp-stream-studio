@@ -1,8 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import type { MusicSource, RdpConfig, StreamConfig } from "@rdp-stream-studio/shared";
+import type {
+  MusicSource,
+  RdpConfig,
+  StreamConfig,
+  VncConfig,
+} from "@rdp-stream-studio/shared";
 import {
   createStreamRecoveryRecord,
   loadStreamRecoveryRecord,
@@ -29,6 +34,7 @@ const musicSource: MusicSource = {
 };
 
 const rdp: RdpConfig = {
+  type: "rdp",
   host: "20.1.2.3",
   port: 3389,
   username: "kamo",
@@ -36,6 +42,17 @@ const rdp: RdpConfig = {
   width: 1920,
   height: 1080,
   ignoreCertificate: true,
+};
+
+const vnc: VncConfig = {
+  type: "vnc",
+  host: "192.168.0.60",
+  port: 5900,
+  password: "vnc-password",
+  width: 1920,
+  height: 1080,
+  shared: true,
+  viewOnly: false,
 };
 
 function withTempDir<T>(task: (dir: string) => T): T {
@@ -54,7 +71,7 @@ describe("stream recovery records", () => {
         status: "active",
         stream,
         musicSource,
-        rdp,
+        source: rdp,
         now: new Date("2026-05-06T14:00:00.000Z"),
       });
 
@@ -67,6 +84,8 @@ describe("stream recovery records", () => {
 
       const loaded = loadStreamRecoveryRecord(dir);
       expect(loaded?.stream.streamKey).toBe("secret-key");
+      expect(loaded?.source?.type).toBe("rdp");
+      expect(loaded?.source?.password).toBe("rdp-password");
       expect(loaded?.rdp?.password).toBe("rdp-password");
       expect(loaded?.musicSource).toEqual(musicSource);
 
@@ -84,6 +103,71 @@ describe("stream recovery records", () => {
       });
       expect(JSON.stringify(summary)).not.toContain("secret-key");
       expect(JSON.stringify(summary)).not.toContain("rdp-password");
+    });
+  });
+
+  test("stores VNC restart details and exposes only a redacted summary", () => {
+    withTempDir((dir) => {
+      const record = createStreamRecoveryRecord({
+        status: "active",
+        stream,
+        musicSource,
+        source: vnc,
+        now: new Date("2026-05-06T14:00:00.000Z"),
+      });
+
+      saveStreamRecoveryRecord(dir, record);
+
+      const raw = readFileSync(join(dir, "last-stream.json"), "utf8");
+      expect(raw).toContain("vnc-password");
+      expect(raw).not.toContain('"rdp"');
+
+      const loaded = loadStreamRecoveryRecord(dir);
+      expect(loaded?.source).toMatchObject({
+        type: "vnc",
+        host: "192.168.0.60",
+        password: "vnc-password",
+      });
+
+      const summary = toLastStreamSummary(loaded);
+      expect(summary).toMatchObject({
+        sourceType: "vnc",
+        canRestart: true,
+        canAutoRestart: true,
+      });
+      expect(JSON.stringify(summary)).not.toContain("vnc-password");
+    });
+  });
+
+  test("loads legacy recovery records that only contain RDP details", () => {
+    withTempDir((dir) => {
+      writeFileSync(
+        join(dir, "last-stream.json"),
+        `${JSON.stringify(
+          {
+          version: 1,
+          status: "active",
+          updatedAt: "2026-05-06T14:00:00.000Z",
+          safeDestination: "rtmp://a.rtmp.youtube.com/live2/********",
+          stream,
+          musicSource,
+          rdp,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+
+      const loaded = loadStreamRecoveryRecord(dir);
+      expect(loaded?.source).toMatchObject({
+        type: "rdp",
+        host: "20.1.2.3",
+        password: "rdp-password",
+      });
+      expect(toLastStreamSummary(loaded)).toMatchObject({
+        sourceType: "rdp",
+        canAutoRestart: true,
+      });
     });
   });
 

@@ -10,10 +10,12 @@ import { z } from "zod";
 import {
   buildSafeStreamDestination,
   MusicSourceSchema,
+  RemoteSourceConfigSchema,
   RdpConfigSchema,
   StreamConfigSchema,
   type LastStreamSummary,
   type MusicSource,
+  type RemoteSourceConfig,
   type RdpConfig,
   type StreamConfig,
 } from "@rdp-stream-studio/shared";
@@ -22,7 +24,7 @@ const recoveryFileName = "last-stream.json";
 
 const StreamRecoveryStatusSchema = z.enum(["active", "interrupted", "stopped"]);
 
-const StreamRecoveryRecordSchema = z.object({
+const RawStreamRecoveryRecordSchema = z.object({
   version: z.literal(1),
   status: StreamRecoveryStatusSchema,
   updatedAt: z.string(),
@@ -30,8 +32,16 @@ const StreamRecoveryRecordSchema = z.object({
   safeDestination: z.string(),
   stream: StreamConfigSchema,
   musicSource: MusicSourceSchema,
+  source: RemoteSourceConfigSchema.optional(),
   rdp: RdpConfigSchema.optional(),
 });
+
+const StreamRecoveryRecordSchema = RawStreamRecoveryRecordSchema.transform(
+  (record) => ({
+    ...record,
+    source: record.source ?? record.rdp,
+  }),
+);
 
 export type StreamRecoveryStatus = z.infer<typeof StreamRecoveryStatusSchema>;
 export type StreamRecoveryRecord = z.infer<typeof StreamRecoveryRecordSchema>;
@@ -44,10 +54,12 @@ export function createStreamRecoveryRecord(input: {
   status: StreamRecoveryStatus;
   stream: StreamConfig;
   musicSource?: MusicSource;
+  source?: RemoteSourceConfig;
   rdp?: RdpConfig;
   reason?: string;
   now?: Date;
 }): StreamRecoveryRecord {
+  const source = input.source ?? input.rdp;
   return {
     version: 1,
     status: input.status,
@@ -56,7 +68,8 @@ export function createStreamRecoveryRecord(input: {
     safeDestination: buildSafeStreamDestination(input.stream),
     stream: input.stream,
     musicSource: input.musicSource ?? { kind: "none", volume: 0.3 },
-    rdp: input.rdp,
+    source,
+    rdp: source?.type === "rdp" ? source : undefined,
   };
 }
 
@@ -122,9 +135,10 @@ export function toLastStreamSummary(
     audioBitrateKbps: record.stream.audioBitrateKbps,
     keyframeSeconds: record.stream.keyframeSeconds,
     musicSourceKind: record.musicSource.kind,
+    sourceType: record.source?.type,
     updatedAt: record.updatedAt,
     reason: record.reason,
     canRestart: true,
-    canAutoRestart: Boolean(record.rdp),
+    canAutoRestart: Boolean(record.source),
   };
 }

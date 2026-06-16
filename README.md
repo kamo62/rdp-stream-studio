@@ -1,14 +1,14 @@
 # RDP Stream Studio
 
 RDP Stream Studio is a Docker-hosted broadcast control surface for streaming a
-remote Windows desktop without running OBS, ffmpeg, or a full livestream encoder
-on that Windows machine.
+remote desktop without running OBS, ffmpeg, or a full livestream encoder on that
+remote machine.
 
 The original use case is cost-aware livestreaming from an Azure VM:
 
 ```text
 Azure VM screen
-  -> lightweight RDP session
+  -> lightweight RDP or VNC session
   -> local Docker container
   -> ffmpeg livestream upload to YouTube, Twitch, or any RTMP endpoint
 ```
@@ -24,7 +24,7 @@ egress costs and makes stream tuning harder to control.
 
 RDP Stream Studio keeps the heavy streaming work outside the VM:
 
-- connect to a Windows VM over RDP;
+- connect to a remote desktop over RDP or raw VNC;
 - view and control that session through an embedded noVNC browser surface;
 - capture the same virtual display inside the container;
 - stream the captured display to YouTube, Twitch, or another RTMP/RTMPS target.
@@ -36,7 +36,7 @@ control locally.
 ## Current Features
 
 - Browser-based "Transmission Deck" UI.
-- Modal RDP connection flow.
+- Configurable RDP or VNC source connection flow.
 - Embedded noVNC remote-control preview.
 - RTMP/RTMPS stream setup for YouTube, Twitch, or a custom endpoint.
 - Fixed 1080p30 streaming profile by default.
@@ -44,7 +44,7 @@ control locally.
 - PulseAudio routing inside the container.
 - Redacted logs for RDP passwords and stream keys.
 - Bottom log drawer with copy and UI-only clear controls.
-- Docker runtime with FreeRDP, Xvfb, x11vnc, noVNC, PulseAudio, and ffmpeg.
+- Docker runtime with FreeRDP, TigerVNC, Xvfb, x11vnc, noVNC, PulseAudio, and ffmpeg.
 
 ## Architecture
 
@@ -62,9 +62,11 @@ docker
   Container entrypoint for Xvfb, PulseAudio, noVNC, x11vnc, and the Bun server
 ```
 
-At runtime, the server supervises two main processes:
+At runtime, the server supervises two main process groups:
 
 - `xfreerdp3` connects to the Windows VM and renders into the virtual X display.
+- `xtigervncviewer` can alternatively connect to a raw VNC server and render
+  into the same virtual X display.
 - `ffmpeg` captures that virtual display and PulseAudio monitor source, then
   pushes the encoded stream to the configured RTMP endpoint.
 
@@ -156,7 +158,7 @@ Music provided by Lofi Girl: https://www.youtube.com/@LofiGirl
 
 In the app:
 
-1. Click `Start RDP` and enter the Windows VM RDP details.
+1. Click `Start Source`, choose `RDP`, and enter the Windows VM RDP details.
 2. Wait for the noVNC preview to show the remote desktop.
 3. Click `Start Stream`.
 4. Choose `YouTube`.
@@ -194,9 +196,33 @@ AUTO_RESTART_STABLE_AFTER_MS=60000
 ```
 
 The recovery file is written with `0600` permissions because it contains the
-private stream key and RDP password needed for automatic restart. Keep
+private stream key and source password needed for automatic restart. Keep
 `MUSIC_UPLOAD_DIR` on trusted storage and do not commit or share
 `last-stream.json`.
+
+## Source Defaults
+
+The app can prefill source fields from environment variables. Passwords are not
+prefilled through runtime config.
+
+```text
+RDP_DEFAULT_HOST=192.168.0.100
+RDP_DEFAULT_PORT=13389
+RDP_DEFAULT_DOMAIN=
+RDP_DEFAULT_USERNAME=
+RDP_DEFAULT_WIDTH=1920
+RDP_DEFAULT_HEIGHT=1080
+
+VNC_DEFAULT_HOST=
+VNC_DEFAULT_PORT=5900
+VNC_DEFAULT_WIDTH=1920
+VNC_DEFAULT_HEIGHT=1080
+VNC_DEFAULT_SHARED=true
+VNC_DEFAULT_VIEW_ONLY=false
+```
+
+VNC source mode expects a raw VNC/RFB endpoint such as `host:5900`. A noVNC web
+URL, including this app's own browser preview URL, is not a raw VNC source.
 
 ## Security Notes
 
@@ -205,15 +231,15 @@ use.
 
 - Do not expose the container directly to the public internet.
 - Put authentication and TLS in front of it before any shared deployment.
-- RDP passwords and stream keys are redacted in logs, but they are still handled
+- RDP/VNC passwords and stream keys are redacted in logs, but they are still handled
   by the running process in memory.
-- The stream recovery file stores the last stream key and RDP password on disk
+- The stream recovery file stores the last stream key and source password on disk
   so interrupted streams can be restarted automatically.
 - Treat stream keys like passwords and rotate them if they are exposed.
 
 ## Roadmap Ideas
 
-- Saved RDP profiles.
+- Saved source profiles.
 - Stream quality presets beyond the default 1080p30 profile.
 - Hardware encoder support where available.
 - Authentication for shared deployments.

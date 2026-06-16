@@ -3,6 +3,7 @@ import {
   buildSafeStreamDestination,
   parseMusicSource,
   parseRdpConfig,
+  parseRemoteSourceConfig,
   parseStreamConfig,
   redactSecrets,
 } from "./index";
@@ -32,6 +33,42 @@ describe("shared config schemas", () => {
         height: 1080,
       }),
     ).toThrow("width");
+  });
+
+  test("normalizes legacy RDP source payloads without an explicit type", () => {
+    expect(
+      parseRemoteSourceConfig({
+        host: "20.1.2.3",
+        username: "demo",
+        password: "password",
+      }),
+    ).toEqual({
+      type: "rdp",
+      host: "20.1.2.3",
+      port: 3389,
+      username: "demo",
+      password: "password",
+      width: 1920,
+      height: 1080,
+      ignoreCertificate: true,
+    });
+  });
+
+  test("normalizes VNC source defaults with an optional password", () => {
+    expect(
+      parseRemoteSourceConfig({
+        type: "vnc",
+        host: "192.168.0.50",
+      }),
+    ).toEqual({
+      type: "vnc",
+      host: "192.168.0.50",
+      port: 5900,
+      width: 1920,
+      height: 1080,
+      shared: true,
+      viewOnly: false,
+    });
   });
 
   test("builds a masked stream destination for logs", () => {

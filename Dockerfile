@@ -11,6 +11,8 @@ RUN apt-get update \
     pulseaudio \
     python3 \
     python3-venv \
+    tigervnc-tools \
+    tigervnc-viewer \
     x11vnc \
     xvfb \
     websockify \

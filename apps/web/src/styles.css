@@ -791,6 +791,35 @@ h1 {
   height: 34px;
 }
 
+.toggleRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+
+.toggleRow label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 36px;
+  border: 1px solid var(--ink-400);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--s-3);
+  background: var(--ink-300);
+  color: var(--paper-200);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.toggleRow input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--signal-amber);
+}
+
 input[type="file"] {
   padding-top: 11px;
 }

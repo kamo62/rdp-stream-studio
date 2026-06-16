@@ -25,6 +25,8 @@ import "./styles.css";
 
 type StudioState = {
   rdp: "idle" | "connecting" | "connected" | "failed";
+  source?: "idle" | "connecting" | "connected" | "failed";
+  sourceType?: SourceType;
   stream: "idle" | "starting" | "live" | "failed";
   safeDestination?: string;
   lastStream?: {
@@ -38,6 +40,7 @@ type StudioState = {
     audioBitrateKbps: number;
     keyframeSeconds: number;
     musicSourceKind: MusicSourceMode;
+    sourceType?: SourceType;
     updatedAt: string;
     reason?: string;
     canRestart: boolean;
@@ -47,7 +50,27 @@ type StudioState = {
 
 type RuntimeConfig = {
   noVncUrl: string;
+  sourceDefaults: {
+    rdp: {
+      host: string;
+      port: number;
+      domain: string;
+      username: string;
+      width: number;
+      height: number;
+    };
+    vnc: {
+      host: string;
+      port: number;
+      width: number;
+      height: number;
+      shared: boolean;
+      viewOnly: boolean;
+    };
+  };
 };
+
+type SourceType = "rdp" | "vnc";
 
 type RdpFormState = {
   host: string;
@@ -55,6 +78,24 @@ type RdpFormState = {
   domain: string;
   username: string;
   password: string;
+  width: string;
+  height: string;
+};
+
+type VncFormState = {
+  host: string;
+  port: string;
+  password: string;
+  width: string;
+  height: string;
+  shared: boolean;
+  viewOnly: boolean;
+};
+
+type SourceFormState = {
+  type: SourceType;
+  rdp: RdpFormState;
+  vnc: VncFormState;
 };
 
 type StreamPlatform = "youtube" | "twitch" | "generic";
@@ -98,6 +139,22 @@ const defaultRdpForm: RdpFormState = {
   domain: "",
   username: "",
   password: "",
+  width: "1920",
+  height: "1080",
+};
+const defaultVncForm: VncFormState = {
+  host: "",
+  port: "5900",
+  password: "",
+  width: "1920",
+  height: "1080",
+  shared: true,
+  viewOnly: false,
+};
+const defaultSourceForm: SourceFormState = {
+  type: "rdp",
+  rdp: defaultRdpForm,
+  vnc: defaultVncForm,
 };
 const platformIngestUrls: Record<StreamPlatform, string> = {
   youtube: "rtmp://a.rtmp.youtube.com/live2",
@@ -136,10 +193,11 @@ const defaultStreamForm: StreamFormState = {
   musicSourceMode: "url",
   musicUrl: defaultMusicUrl,
 };
-const rdpFormStorageKey = "rdp-stream-studio:rdp-form";
+const sourceFormStorageKey = "rdp-stream-studio:source-form";
+const legacyRdpFormStorageKey = "rdp-stream-studio:rdp-form";
 const streamFormStorageKey = "rdp-stream-studio:stream-form";
 
-function readStoredForm<T extends Record<string, string>>(
+function readStoredForm<T>(
   key: string,
   fallback: T,
 ): T {
@@ -150,10 +208,45 @@ function readStoredForm<T extends Record<string, string>>(
     }
 
     const parsed = JSON.parse(raw) as Partial<T>;
-    return { ...fallback, ...parsed };
+    return mergeFormDefaults(fallback, parsed);
   } catch {
     return fallback;
   }
+}
+
+function mergeFormDefaults<T>(fallback: T, parsed: Partial<T>): T {
+  if (
+    typeof fallback !== "object" ||
+    fallback === null ||
+    typeof parsed !== "object" ||
+    parsed === null
+  ) {
+    return fallback;
+  }
+
+  const merged: Record<string, unknown> = { ...(fallback as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(parsed)) {
+    const fallbackValue = merged[key];
+    merged[key] =
+      typeof fallbackValue === "object" &&
+      fallbackValue !== null &&
+      typeof value === "object" &&
+      value !== null
+        ? mergeFormDefaults(fallbackValue, value as Record<string, unknown>)
+        : value;
+  }
+  return merged as T;
+}
+
+function stringifySourceDefaults<T extends Record<string, string | number | boolean>>(
+  defaults: T,
+): { [K in keyof T]: T[K] extends number ? string : T[K] } {
+  return Object.fromEntries(
+    Object.entries(defaults).map(([key, value]) => [
+      key,
+      typeof value === "number" ? String(value) : value,
+    ]),
+  ) as { [K in keyof T]: T[K] extends number ? string : T[K] };
 }
 
 async function postJson<T>(url: string, body?: unknown): Promise<T> {
@@ -175,12 +268,13 @@ async function postJson<T>(url: string, body?: unknown): Promise<T> {
   return data as T;
 }
 
-function rdpStatusLabel(status: StudioState["rdp"]): string {
+function sourceStatusLabel(status: StudioState["rdp"], sourceType?: SourceType): string {
+  const prefix = sourceType ? sourceType.toUpperCase() : "SRC";
   const labels: Record<StudioState["rdp"], string> = {
-    idle: "RDP · STANDBY",
-    connecting: "RDP · TUNING",
-    connected: "RDP · LINK",
-    failed: "RDP · FAULT",
+    idle: `${prefix} · STANDBY`,
+    connecting: `${prefix} · TUNING`,
+    connected: `${prefix} · LINK`,
+    failed: `${prefix} · FAULT`,
   };
   return labels[status];
 }
@@ -200,7 +294,9 @@ function parseLogLine(raw: string): LogLine {
   const iso = match?.groups?.iso;
   const message = match?.groups?.message ?? raw;
   const lower = message.toLowerCase();
-  const sourceMatch = message.match(/^(?<source>xfreerdp|ffmpeg|stream|rdp|request):?/i);
+  const sourceMatch = message.match(
+    /^(?<source>xfreerdp|xtigervncviewer|ffmpeg|stream|rdp|vnc|source|request):?/i,
+  );
   const source = sourceMatch?.groups?.source?.toLowerCase() ?? "sys";
 
   let severity: LogLine["severity"] = "info";
@@ -235,19 +331,46 @@ function App() {
   const [musicFile, setMusicFile] = useState<File>();
   const [pending, setPending] = useState<PendingAction>();
   const [modal, setModal] = useState<ModalMode>();
-  const [showRdpPassword, setShowRdpPassword] = useState(false);
+  const [showSourcePassword, setShowSourcePassword] = useState(false);
   const [showStreamKey, setShowStreamKey] = useState(false);
   const [customIngestUrl, setCustomIngestUrl] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [clearedLogCount, setClearedLogCount] = useState(0);
-  const [rdpForm, setRdpForm] = useState<RdpFormState>(() =>
-    readStoredForm(rdpFormStorageKey, defaultRdpForm),
+  const hadStoredSourceForm = useRef(
+    Boolean(window.localStorage.getItem(sourceFormStorageKey)),
   );
+  const [sourceForm, setSourceForm] = useState<SourceFormState>(() => {
+    const sourceForm = readStoredForm(sourceFormStorageKey, defaultSourceForm);
+    const legacyRdpForm = window.localStorage.getItem(legacyRdpFormStorageKey)
+      ? readStoredForm(legacyRdpFormStorageKey, defaultRdpForm)
+      : undefined;
+    return legacyRdpForm
+      ? { ...sourceForm, rdp: mergeFormDefaults(sourceForm.rdp, legacyRdpForm) }
+      : sourceForm;
+  });
   const [streamForm, setStreamForm] = useState<StreamFormState>(() =>
     readStoredForm(streamFormStorageKey, defaultStreamForm),
   );
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig>({
     noVncUrl: fallbackNoVncUrl,
+    sourceDefaults: {
+      rdp: {
+        host: "",
+        port: 3389,
+        domain: "",
+        username: "",
+        width: 1920,
+        height: 1080,
+      },
+      vnc: {
+        host: "",
+        port: 5900,
+        width: 1920,
+        height: 1080,
+        shared: true,
+        viewOnly: false,
+      },
+    },
   });
 
   const visibleLogs = useMemo(
@@ -256,11 +379,31 @@ function App() {
   );
   const latestLog = visibleLogs.at(-1);
   const isLive = state.stream === "live";
+  const sourceStatus = state.source ?? state.rdp;
+  const sourceType = state.sourceType ?? sourceForm.type;
 
   useEffect(() => {
     void fetch("/api/runtime-config")
       .then((response) => response.json())
-      .then((data: RuntimeConfig) => setRuntimeConfig(data))
+      .then((data: RuntimeConfig) => {
+        setRuntimeConfig(data);
+        if (!hadStoredSourceForm.current) {
+          setSourceForm((current) => ({
+            ...current,
+            rdp: {
+              ...current.rdp,
+              ...stringifySourceDefaults(data.sourceDefaults.rdp),
+              password: current.rdp.password,
+            },
+            vnc: {
+              ...current.vnc,
+              ...stringifySourceDefaults(data.sourceDefaults.vnc),
+              password: current.vnc.password,
+            },
+          }));
+          hadStoredSourceForm.current = true;
+        }
+      })
       .catch(() => undefined);
 
     const id = setInterval(() => {
@@ -273,8 +416,8 @@ function App() {
   }, []);
 
   useEffect(() => {
-    window.localStorage.setItem(rdpFormStorageKey, JSON.stringify(rdpForm));
-  }, [rdpForm]);
+    window.localStorage.setItem(sourceFormStorageKey, JSON.stringify(sourceForm));
+  }, [sourceForm]);
 
   useEffect(() => {
     window.localStorage.setItem(
@@ -308,22 +451,38 @@ function App() {
 
   async function connect() {
     await runAction("connect", async () => {
+      const body =
+        sourceForm.type === "rdp"
+          ? {
+              type: "rdp",
+              host: sourceForm.rdp.host,
+              port: Number(sourceForm.rdp.port),
+              username: sourceForm.rdp.username,
+              password: sourceForm.rdp.password,
+              domain: sourceForm.rdp.domain || undefined,
+              width: Number(sourceForm.rdp.width),
+              height: Number(sourceForm.rdp.height),
+              ignoreCertificate: true,
+            }
+          : {
+              type: "vnc",
+              host: sourceForm.vnc.host,
+              port: Number(sourceForm.vnc.port),
+              password: sourceForm.vnc.password || undefined,
+              width: Number(sourceForm.vnc.width),
+              height: Number(sourceForm.vnc.height),
+              shared: sourceForm.vnc.shared,
+              viewOnly: sourceForm.vnc.viewOnly,
+            };
       const next = await postJson<StudioState>("/api/sessions/connect", {
-        host: rdpForm.host,
-        port: Number(rdpForm.port),
-        username: rdpForm.username,
-        password: rdpForm.password,
-        domain: rdpForm.domain || undefined,
-        width: 1920,
-        height: 1080,
-        ignoreCertificate: true,
+        ...body,
       });
       setState(next);
       setModal(undefined);
     });
   }
 
-  async function disconnectRdp() {
+  async function disconnectSource() {
     await runAction("disconnect", async () => {
       const next = await postJson<StudioState>("/api/sessions/disconnect");
       setState(next);
@@ -445,11 +604,15 @@ function App() {
   return (
     <main className={`deckShell ${isLive ? "isLive" : ""}`}>
       <aside className="orientationStrip" aria-hidden="true">
-        RDP-STREAM-STUDIO · v0.1 · TX-DECK
+        RDP-STREAM-STUDIO · v0.2.0 · TX-DECK
       </aside>
 
       <section className="studioFrame">
-        <Topbar rdp={state.rdp} stream={state.stream} />
+        <Topbar
+          sourceStatus={sourceStatus}
+          sourceType={sourceType}
+          stream={state.stream}
+        />
 
         {error ? (
           <div className="errorBox" role="alert">
@@ -462,7 +625,7 @@ function App() {
         ) : null}
 
         <PreviewPane
-          rdpStatus={state.rdp}
+          sourceStatus={sourceStatus}
           streamStatus={state.stream}
           noVncUrl={runtimeConfig.noVncUrl}
         />
@@ -472,8 +635,9 @@ function App() {
           pending={pending}
           latestLog={latestLog}
           logsOpen={logsOpen}
-          onStartRdp={() => setModal("rdp")}
-          onStopRdp={() => void disconnectRdp()}
+          sourceStatus={sourceStatus}
+          onStartSource={() => setModal("rdp")}
+          onStopSource={() => void disconnectSource()}
           onStartStream={() => setModal("stream")}
           onRestartStream={() => void restartStream()}
           onStopStream={() => void stopStream()}
@@ -489,68 +653,47 @@ function App() {
       </section>
 
       {modal === "rdp" ? (
-        <Modal title="CH 01 — RDP LINK" onClose={() => setModal(undefined)}>
+        <Modal title="CH 01 — SOURCE LINK" onClose={() => setModal(undefined)}>
           <form className="moduleForm" onSubmit={connectFromForm}>
-            <Field label="Host">
-              <input
-                name="host"
-                placeholder="20.1.2.3"
-                required
-                value={rdpForm.host}
+            <Field label="Source Type">
+              <select
+                name="sourceType"
+                value={sourceForm.type}
                 onChange={(event) =>
-                  setRdpForm({ ...rdpForm, host: event.currentTarget.value })
+                  setSourceForm({
+                    ...sourceForm,
+                    type: event.currentTarget.value as SourceType,
+                  })
                 }
-              />
+              >
+                <option value="rdp">RDP</option>
+                <option value="vnc">VNC</option>
+              </select>
             </Field>
-            <div className="grid2">
-              <Field label="Port" unit="TCP">
-                <input
-                  name="port"
-                  type="number"
-                  required
-                  value={rdpForm.port}
-                  onChange={(event) =>
-                    setRdpForm({ ...rdpForm, port: event.currentTarget.value })
-                  }
-                />
-              </Field>
-              <Field label="Domain">
-                <input
-                  name="domain"
-                  placeholder="optional"
-                  value={rdpForm.domain}
-                  onChange={(event) =>
-                    setRdpForm({ ...rdpForm, domain: event.currentTarget.value })
-                  }
-                />
-              </Field>
-            </div>
-            <Field label="Username">
-              <input
-                name="username"
-                required
-                value={rdpForm.username}
-                onChange={(event) =>
-                  setRdpForm({ ...rdpForm, username: event.currentTarget.value })
-                }
+
+            {sourceForm.type === "rdp" ? (
+              <RdpSourceFields
+                form={sourceForm.rdp}
+                passwordVisible={showSourcePassword}
+                onTogglePassword={() => setShowSourcePassword((visible) => !visible)}
+                onChange={(rdp) => setSourceForm({ ...sourceForm, rdp })}
               />
-            </Field>
-            <Field label="Password">
-              <SecretInput
-                name="password"
-                value={rdpForm.password}
-                visible={showRdpPassword}
-                onToggle={() => setShowRdpPassword((visible) => !visible)}
-                onChange={(value) => setRdpForm({ ...rdpForm, password: value })}
+            ) : (
+              <VncSourceFields
+                form={sourceForm.vnc}
+                passwordVisible={showSourcePassword}
+                onTogglePassword={() => setShowSourcePassword((visible) => !visible)}
+                onChange={(vnc) => setSourceForm({ ...sourceForm, vnc })}
               />
-            </Field>
+            )}
+
             <div className="modalActions">
               <button type="button" className="ghostButton" onClick={() => setModal(undefined)}>
                 Cancel
               </button>
               <button type="submit" className="primaryButton" disabled={pending === "connect"}>
                 {pending === "connect" ? <Loader2 className="spin" size={17} /> : <SatelliteDish size={17} />}
-                {pending === "connect" ? "Tuning Link" : "Connect RDP"}
+                {pending === "connect" ? "Tuning Link" : `Connect ${sourceForm.type.toUpperCase()}`}
               </button>
             </div>
           </form>
@@ -707,20 +850,26 @@ function App() {
 }
 
 function Topbar({
-  rdp,
+  sourceStatus,
+  sourceType,
   stream,
 }: {
-  rdp: StudioState["rdp"];
+  sourceStatus: StudioState["rdp"];
+  sourceType?: SourceType;
   stream: StudioState["stream"];
 }) {
   return (
     <header className="topbar">
       <div>
-        <p className="eyebrow">Docker RDP capture</p>
+        <p className="eyebrow">Docker remote capture</p>
         <h1>RDP Stream Studio</h1>
       </div>
       <div className="statusRack">
-        <StatusLamp kind="rdp" state={rdp} label={rdpStatusLabel(rdp)} />
+        <StatusLamp
+          kind="rdp"
+          state={sourceStatus}
+          label={sourceStatusLabel(sourceStatus, sourceType)}
+        />
         <StatusLamp kind="stream" state={stream} label={streamStatusLabel(stream)} />
       </div>
     </header>
@@ -745,18 +894,18 @@ function StatusLamp({
 }
 
 function PreviewPane({
-  rdpStatus,
+  sourceStatus,
   streamStatus,
   noVncUrl,
 }: {
-  rdpStatus: StudioState["rdp"];
+  sourceStatus: StudioState["rdp"];
   streamStatus: StudioState["stream"];
   noVncUrl: string;
 }) {
   return (
     <section className="previewDeck">
-      {rdpStatus === "connected" ? (
-        <iframe title="RDP remote control" src={noVncUrl} />
+      {sourceStatus === "connected" ? (
+        <iframe title="Remote source control" src={noVncUrl} />
       ) : (
         <div className="emptyPreview">
           <div className="crtFrame">
@@ -765,9 +914,9 @@ function PreviewPane({
             <span className="carrierPulse">■ ■ ■</span>
           </div>
           <ol className="signalReceipt">
-            <li className={rdpStatus === "connecting" ? "active typing" : "active"}>
+            <li className={sourceStatus === "connecting" ? "active typing" : "active"}>
               <span>01</span>
-              {rdpStatus === "connecting" ? "ESTABLISHING..." : "ENTER RDP CREDENTIALS"}
+              {sourceStatus === "connecting" ? "ESTABLISHING..." : "SELECT SOURCE"}
             </li>
             <li>
               <span>02</span>
@@ -795,8 +944,9 @@ function TransportBar({
   pending,
   latestLog,
   logsOpen,
-  onStartRdp,
-  onStopRdp,
+  sourceStatus,
+  onStartSource,
+  onStopSource,
   onStartStream,
   onRestartStream,
   onStopStream,
@@ -806,14 +956,15 @@ function TransportBar({
   pending?: PendingAction;
   latestLog?: LogLine;
   logsOpen: boolean;
-  onStartRdp: () => void;
-  onStopRdp: () => void;
+  sourceStatus: StudioState["rdp"];
+  onStartSource: () => void;
+  onStopSource: () => void;
   onStartStream: () => void;
   onRestartStream: () => void;
   onStopStream: () => void;
   onToggleLogs: () => void;
 }) {
-  const canStream = state.rdp === "connected";
+  const canStream = sourceStatus === "connected";
   const canRestartLast =
     state.stream !== "live" &&
     state.stream !== "starting" &&
@@ -828,20 +979,20 @@ function TransportBar({
   return (
     <footer className="transport">
       <div className="buttonBank">
-        {state.rdp === "connected" ? (
+        {sourceStatus === "connected" ? (
           <button
             type="button"
             className="stopButton"
             disabled={pending === "disconnect"}
-            onClick={onStopRdp}
+            onClick={onStopSource}
           >
             {pending === "disconnect" ? <Loader2 className="spin" size={17} /> : <Square size={17} />}
-            Stop RDP
+            Stop Source
           </button>
         ) : (
-          <button type="button" className="primaryButton" onClick={onStartRdp}>
+          <button type="button" className="primaryButton" onClick={onStartSource}>
             <SatelliteDish size={17} />
-            Start RDP
+            Start Source
           </button>
         )}
 
@@ -978,6 +1129,184 @@ function Modal({
   );
 }
 
+function RdpSourceFields({
+  form,
+  passwordVisible,
+  onTogglePassword,
+  onChange,
+}: {
+  form: RdpFormState;
+  passwordVisible: boolean;
+  onTogglePassword: () => void;
+  onChange: (form: RdpFormState) => void;
+}) {
+  return (
+    <>
+      <Field label="Host">
+        <input
+          name="rdpHost"
+          placeholder="192.168.0.100"
+          required
+          value={form.host}
+          onChange={(event) => onChange({ ...form, host: event.currentTarget.value })}
+        />
+      </Field>
+      <div className="grid2">
+        <Field label="Port" unit="TCP">
+          <input
+            name="rdpPort"
+            type="number"
+            required
+            value={form.port}
+            onChange={(event) => onChange({ ...form, port: event.currentTarget.value })}
+          />
+        </Field>
+        <Field label="Domain">
+          <input
+            name="rdpDomain"
+            placeholder="optional"
+            value={form.domain}
+            onChange={(event) => onChange({ ...form, domain: event.currentTarget.value })}
+          />
+        </Field>
+      </div>
+      <Field label="Username">
+        <input
+          name="rdpUsername"
+          required
+          value={form.username}
+          onChange={(event) => onChange({ ...form, username: event.currentTarget.value })}
+        />
+      </Field>
+      <Field label="Password">
+        <SecretInput
+          name="rdpPassword"
+          value={form.password}
+          visible={passwordVisible}
+          onToggle={onTogglePassword}
+          onChange={(password) => onChange({ ...form, password })}
+        />
+      </Field>
+      <DisplaySizeFields
+        prefix="rdp"
+        width={form.width}
+        height={form.height}
+        onChange={(next) => onChange({ ...form, ...next })}
+      />
+    </>
+  );
+}
+
+function VncSourceFields({
+  form,
+  passwordVisible,
+  onTogglePassword,
+  onChange,
+}: {
+  form: VncFormState;
+  passwordVisible: boolean;
+  onTogglePassword: () => void;
+  onChange: (form: VncFormState) => void;
+}) {
+  return (
+    <>
+      <Field label="Host">
+        <input
+          name="vncHost"
+          placeholder="192.168.0.50"
+          required
+          value={form.host}
+          onChange={(event) => onChange({ ...form, host: event.currentTarget.value })}
+        />
+      </Field>
+      <div className="grid2">
+        <Field label="Port" unit="TCP">
+          <input
+            name="vncPort"
+            type="number"
+            required
+            value={form.port}
+            onChange={(event) => onChange({ ...form, port: event.currentTarget.value })}
+          />
+        </Field>
+        <Field label="Password">
+          <SecretInput
+            name="vncPassword"
+            value={form.password}
+            visible={passwordVisible}
+            required={false}
+            onToggle={onTogglePassword}
+            onChange={(password) => onChange({ ...form, password })}
+          />
+        </Field>
+      </div>
+      <DisplaySizeFields
+        prefix="vnc"
+        width={form.width}
+        height={form.height}
+        onChange={(next) => onChange({ ...form, ...next })}
+      />
+      <div className="toggleRow">
+        <label>
+          <input
+            type="checkbox"
+            checked={form.shared}
+            onChange={(event) => onChange({ ...form, shared: event.currentTarget.checked })}
+          />
+          Shared
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={form.viewOnly}
+            onChange={(event) => onChange({ ...form, viewOnly: event.currentTarget.checked })}
+          />
+          View only
+        </label>
+      </div>
+    </>
+  );
+}
+
+function DisplaySizeFields({
+  prefix,
+  width,
+  height,
+  onChange,
+}: {
+  prefix: string;
+  width: string;
+  height: string;
+  onChange: (size: { width: string; height: string }) => void;
+}) {
+  return (
+    <div className="grid2">
+      <Field label="Width">
+        <input
+          name={`${prefix}Width`}
+          type="number"
+          min="640"
+          max="3840"
+          required
+          value={width}
+          onChange={(event) => onChange({ width: event.currentTarget.value, height })}
+        />
+      </Field>
+      <Field label="Height">
+        <input
+          name={`${prefix}Height`}
+          type="number"
+          min="360"
+          max="2160"
+          required
+          value={height}
+          onChange={(event) => onChange({ width, height: event.currentTarget.value })}
+        />
+      </Field>
+    </div>
+  );
+}
+
 function Field({
   label,
   unit,
@@ -1002,12 +1331,14 @@ function SecretInput({
   name,
   value,
   visible,
+  required = true,
   onToggle,
   onChange,
 }: {
   name: string;
   value: string;
   visible: boolean;
+  required?: boolean;
   onToggle: () => void;
   onChange: (value: string) => void;
 }) {
@@ -1016,7 +1347,7 @@ function SecretInput({
       <input
         name={name}
         type={visible ? "text" : "password"}
-        required
+        required={required}
         value={value}
         onChange={(event: ChangeEvent<HTMLInputElement>) =>
           onChange(event.currentTarget.value)
