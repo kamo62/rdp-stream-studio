@@ -5,9 +5,32 @@ export const ResolutionSchema = z.object({
   height: z.number().int().min(360).max(2160).default(1080),
 });
 
+// A remote source host must be a bare hostname or IP. People paste URLs (e.g.
+// the noVNC preview URL) into the host field, which breaks the RDP/VNC clients,
+// so strip any scheme, credentials, and path, and reject an embedded port.
+export function normalizeHost(value: string): string {
+  return value
+    .trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .replace(/^[^@/]*@/, "")
+    .replace(/[/?#].*$/, "")
+    .trim();
+}
+
+export const HostSchema = z
+  .string()
+  .trim()
+  .min(1, "host is required")
+  .transform(normalizeHost)
+  .refine((host) => host.length > 0, "host is required")
+  .refine(
+    (host) => !/^[^:]+:\d+$/.test(host),
+    "host must be a hostname or IP without a port; set the port field separately",
+  );
+
 export const RdpConfigSchema = z.object({
   type: z.literal("rdp").default("rdp"),
-  host: z.string().trim().min(1, "host is required"),
+  host: HostSchema,
   port: z.number().int().min(1).max(65535).default(3389),
   username: z.string().trim().min(1, "username is required"),
   password: z.string().min(1, "password is required"),
@@ -19,7 +42,7 @@ export const RdpConfigSchema = z.object({
 
 export const VncConfigSchema = z.object({
   type: z.literal("vnc"),
-  host: z.string().trim().min(1, "host is required"),
+  host: HostSchema,
   port: z.number().int().min(1).max(65535).default(5900),
   password: z.string().optional(),
   width: z.number().int().min(640, "width must be at least 640").default(1920),

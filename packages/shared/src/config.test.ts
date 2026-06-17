@@ -71,6 +71,42 @@ describe("shared config schemas", () => {
     });
   });
 
+  test("strips a URL scheme and path from a pasted source host", () => {
+    expect(
+      parseRemoteSourceConfig({
+        type: "vnc",
+        host: "http://192.168.0.100/",
+        port: 15901,
+      }).host,
+    ).toBe("192.168.0.100");
+
+    expect(
+      parseRemoteSourceConfig({
+        host: "https://desktop.example.com/path?x=1",
+        username: "demo",
+        password: "password",
+      }).host,
+    ).toBe("desktop.example.com");
+  });
+
+  test("rejects a source host that includes a port", () => {
+    expect(() =>
+      parseRemoteSourceConfig({
+        type: "vnc",
+        host: "192.168.0.100:5901",
+      }),
+    ).toThrow("port");
+  });
+
+  test("keeps an IPv6 literal host intact", () => {
+    expect(
+      parseRemoteSourceConfig({
+        type: "vnc",
+        host: "fe80::1",
+      }).host,
+    ).toBe("fe80::1");
+  });
+
   test("builds a masked stream destination for logs", () => {
     expect(
       buildSafeStreamDestination({

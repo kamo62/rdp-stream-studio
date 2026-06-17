@@ -10,3 +10,5 @@ payload support without breaking existing RDP clients.
   surface for the local virtual display.
 - Added VNC stream recovery support and legacy RDP recovery compatibility.
 - Added music-only or silent audio handling for VNC sources.
+- Normalized the source host so a pasted URL (scheme, credentials, or path) is
+  reduced to a bare hostname or IP, and rejected a host that includes a port.
