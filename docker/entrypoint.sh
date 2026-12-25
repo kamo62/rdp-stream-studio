@@ -74,17 +74,20 @@ openbox &
 openbox_pid=$!
 pids+=("$openbox_pid")
 
-x11vnc -display "$DISPLAY" -forever -shared -nopw -rfbport 5900 -quiet &
+x11vnc -display "$DISPLAY" -localhost -forever -shared -nopw -rfbport 5900 -quiet &
 x11vnc_pid=$!
 pids+=("$x11vnc_pid")
 
-websockify --web=/usr/share/novnc/ --heartbeat="${WEBSOCKIFY_HEARTBEAT_SECONDS:-30}" 6080 localhost:5900 &
+websockify --web=/usr/share/novnc/ --heartbeat="${WEBSOCKIFY_HEARTBEAT_SECONDS:-30}" 127.0.0.1:6080 127.0.0.1:5900 &
 websockify_pid=$!
 pids+=("$websockify_pid")
 
-bun --cwd /app/apps/server src/index.ts &
+PORT=3001 STUDIO_LISTEN_HOST=127.0.0.1 bun --cwd /app/apps/server src/index.ts &
 bun_pid=$!
 pids+=("$bun_pid")
+
+nginx -g "daemon off;" &
+pids+=("$!")
 
 set +e
 wait -n "${pids[@]}"

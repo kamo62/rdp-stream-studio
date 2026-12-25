@@ -12,6 +12,7 @@ export type FfmpegCommandInput = {
   pulseSource: string;
   audioMode?: FfmpegAudioMode;
   musicInput?: FfmpegMusicInput;
+  mirror?: boolean;
   captureResolution?: StreamConfig["resolution"];
   stream: StreamConfig;
 };
@@ -98,8 +99,8 @@ export function buildFfmpegArgs(input: FfmpegCommandInput): string[] {
     "-f",
     "x11grab",
     "-draw_mouse",
-    "1",
-    "-r",
+    input.mirror ? "0" : "1",
+    "-framerate",
     String(stream.fps),
     "-video_size",
     `${captureResolution.width}x${captureResolution.height}`,
@@ -113,6 +114,9 @@ export function buildFfmpegArgs(input: FfmpegCommandInput): string[] {
   return [
     ...baseArgs,
     ...audioArgs,
+    "-r",
+    String(stream.fps),
+    ...(input.mirror ? ["-filter_threads", "2", "-threads:v", "3"] : []),
     "-c:v",
     "libx264",
     "-preset",

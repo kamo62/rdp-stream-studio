@@ -85,7 +85,7 @@ describe("stream recovery records", () => {
       const loaded = loadStreamRecoveryRecord(dir);
       expect(loaded?.stream.streamKey).toBe("secret-key");
       expect(loaded?.source?.type).toBe("rdp");
-      expect(loaded?.source?.password).toBe("rdp-password");
+      expect(loaded?.source).toMatchObject({ password: "rdp-password" });
       expect(loaded?.rdp?.password).toBe("rdp-password");
       expect(loaded?.musicSource).toEqual(musicSource);
 

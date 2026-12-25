@@ -312,6 +312,15 @@ h1 {
   background: var(--ink-000);
 }
 
+.previewDeck.mirror {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.mirrorNote {
+  margin: 0;
+  padding: var(--s-2) var(--s-3);
+}
+
 .emptyPreview {
   display: grid;
   place-items: center;
@@ -835,6 +844,13 @@ input[type="file"] {
   font-size: 0.86rem;
   letter-spacing: 0;
   text-transform: none;
+}
+
+.hint.warning {
+  margin: 0;
+  border-left: 3px solid var(--signal-amber);
+  padding-left: var(--s-3);
+  color: var(--paper-100);
 }
 
 .fileChip {

@@ -51,13 +51,19 @@ export const VncConfigSchema = z.object({
   viewOnly: z.boolean().default(false),
 });
 
+export const X11ConfigSchema = z.strictObject({
+  type: z.literal("x11"),
+  mode: z.enum(["window", "desktop"]).default("window"),
+});
+export type X11Config = z.infer<typeof X11ConfigSchema>;
+
 export const RemoteSourceConfigSchema = z.preprocess((input) => {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     return input;
   }
 
   return "type" in input ? input : { ...input, type: "rdp" };
-}, z.discriminatedUnion("type", [RdpConfigSchema, VncConfigSchema]));
+}, z.discriminatedUnion("type", [RdpConfigSchema, VncConfigSchema, X11ConfigSchema]));
 
 export const StreamConfigSchema = z.object({
   platform: z.enum(["youtube", "twitch", "generic"]).default("youtube"),
@@ -81,7 +87,7 @@ export const LastStreamSummarySchema = z.object({
   audioBitrateKbps: z.number().int(),
   keyframeSeconds: z.number().int(),
   musicSourceKind: z.enum(["none", "uploaded", "url"]),
-  sourceType: z.enum(["rdp", "vnc"]).optional(),
+  sourceType: z.enum(["rdp", "vnc", "x11"]).optional(),
   updatedAt: z.string(),
   reason: z.string().optional(),
   canRestart: z.boolean().default(true),
@@ -112,7 +118,7 @@ export const MusicSourceSchema = z
 export const SessionStateSchema = z.object({
   rdp: z.enum(["idle", "connecting", "connected", "failed"]).default("idle"),
   source: z.enum(["idle", "connecting", "connected", "failed"]).default("idle"),
-  sourceType: z.enum(["rdp", "vnc"]).optional(),
+  sourceType: z.enum(["rdp", "vnc", "x11"]).optional(),
   stream: z.enum(["idle", "starting", "live", "failed"]).default("idle"),
   safeDestination: z.string().optional(),
   lastStream: LastStreamSummarySchema.optional(),

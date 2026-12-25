@@ -49,6 +49,7 @@ type StudioState = {
 };
 
 type RuntimeConfig = {
+  x11Enabled?: boolean;
   noVncUrl: string;
   sourceDefaults: {
     rdp: {
@@ -70,7 +71,8 @@ type RuntimeConfig = {
   };
 };
 
-type SourceType = "rdp" | "vnc";
+type SourceType = "rdp" | "vnc" | "x11";
+type X11Mode = "window" | "desktop";
 
 type RdpFormState = {
   host: string;
@@ -96,6 +98,7 @@ type SourceFormState = {
   type: SourceType;
   rdp: RdpFormState;
   vnc: VncFormState;
+  x11: { mode: X11Mode };
 };
 
 type StreamPlatform = "youtube" | "twitch" | "generic";
@@ -132,7 +135,7 @@ type LogLine = {
 
 const emptyState: StudioState = { rdp: "idle", stream: "idle", logs: [] };
 const fallbackNoVncUrl =
-  "http://localhost:6080/vnc.html?autoconnect=1&resize=scale&path=websockify";
+  "/preview/vnc.html?autoconnect=1&resize=scale&path=/preview/websockify";
 const defaultRdpForm: RdpFormState = {
   host: "",
   port: "3389",
@@ -155,6 +158,7 @@ const defaultSourceForm: SourceFormState = {
   type: "rdp",
   rdp: defaultRdpForm,
   vnc: defaultVncForm,
+  x11: { mode: "window" },
 };
 const platformIngestUrls: Record<StreamPlatform, string> = {
   youtube: "rtmp://a.rtmp.youtube.com/live2",
@@ -171,13 +175,13 @@ const streamProfiles: Record<
   }
 > = {
   "1080p": {
-    label: "1080p30 · ideal",
+    label: "1080p30 · more detail",
     width: 1920,
     height: 1080,
     bitrateKbps: "6000",
   },
   "720p": {
-    label: "720p30 · safer",
+    label: "720p30 · lower CPU",
     width: 1280,
     height: 720,
     bitrateKbps: "3500",
@@ -190,7 +194,7 @@ const defaultStreamForm: StreamFormState = {
   streamKey: "",
   resolutionProfile: "1080p",
   videoBitrateKbps: "6000",
-  musicSourceMode: "url",
+  musicSourceMode: "none",
   musicUrl: defaultMusicUrl,
 };
 const sourceFormStorageKey = "rdp-stream-studio:source-form";
@@ -295,7 +299,7 @@ function parseLogLine(raw: string): LogLine {
   const message = match?.groups?.message ?? raw;
   const lower = message.toLowerCase();
   const sourceMatch = message.match(
-    /^(?<source>xfreerdp|xtigervncviewer|ffmpeg|stream|rdp|vnc|source|request):?/i,
+    /^(?<source>xfreerdp|xtigervncviewer|x11-mirror|ffmpeg|stream|rdp|vnc|source|request):?/i,
   );
   const source = sourceMatch?.groups?.source?.toLowerCase() ?? "sys";
 
@@ -377,10 +381,11 @@ function App() {
     () => state.logs.slice(clearedLogCount).map(parseLogLine),
     [clearedLogCount, state.logs],
   );
-  const latestLog = visibleLogs.at(-1);
+  const latestLog = logsOpen ? visibleLogs.at(-1) : state.logs.slice(-1).map(parseLogLine)[0];
   const isLive = state.stream === "live";
   const sourceStatus = state.source ?? state.rdp;
   const sourceType = state.sourceType ?? sourceForm.type;
+  const x11Enabled = runtimeConfig.x11Enabled === true;
 
   useEffect(() => {
     void fetch("/api/runtime-config")
@@ -390,6 +395,7 @@ function App() {
         if (!hadStoredSourceForm.current) {
           setSourceForm((current) => ({
             ...current,
+            type: data.x11Enabled ? "x11" : current.type,
             rdp: {
               ...current.rdp,
               ...stringifySourceDefaults(data.sourceDefaults.rdp),
@@ -406,14 +412,37 @@ function App() {
       })
       .catch(() => undefined);
 
-    const id = setInterval(() => {
-      void fetch("/api/status")
-        .then((response) => response.json())
-        .then((data: StudioState) => setState(data))
-        .catch(() => undefined);
-    }, 1500);
-    return () => clearInterval(id);
   }, []);
+
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const onVisibility = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!visible || pending) return;
+    const controller = new AbortController();
+    let timer: number;
+    async function poll() {
+      try {
+        const res = await fetch(logsOpen ? "/api/status" : "/api/status?logs=latest", {
+          signal: controller.signal,
+        });
+        if (res.ok) setState(await res.json() as StudioState);
+      } catch {
+        // Retry transient failures on the next tick.
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, 1500);
+      }
+    }
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [visible, logsOpen, pending]);
 
   useEffect(() => {
     window.localStorage.setItem(sourceFormStorageKey, JSON.stringify(sourceForm));
@@ -464,16 +493,18 @@ function App() {
               height: Number(sourceForm.rdp.height),
               ignoreCertificate: true,
             }
-          : {
-              type: "vnc",
-              host: sourceForm.vnc.host,
-              port: Number(sourceForm.vnc.port),
-              password: sourceForm.vnc.password || undefined,
-              width: Number(sourceForm.vnc.width),
-              height: Number(sourceForm.vnc.height),
-              shared: sourceForm.vnc.shared,
-              viewOnly: sourceForm.vnc.viewOnly,
-            };
+          : sourceForm.type === "vnc"
+            ? {
+                type: "vnc",
+                host: sourceForm.vnc.host,
+                port: Number(sourceForm.vnc.port),
+                password: sourceForm.vnc.password || undefined,
+                width: Number(sourceForm.vnc.width),
+                height: Number(sourceForm.vnc.height),
+                shared: sourceForm.vnc.shared,
+                viewOnly: sourceForm.vnc.viewOnly,
+              }
+            : { type: "x11", mode: sourceForm.x11.mode };
       const next = await postJson<StudioState>("/api/sessions/connect", {
         ...body,
       });
@@ -626,8 +657,9 @@ function App() {
 
         <PreviewPane
           sourceStatus={sourceStatus}
+          sourceType={state.sourceType}
           streamStatus={state.stream}
-          noVncUrl={runtimeConfig.noVncUrl}
+          noVncUrl={visible || sourceType !== "x11" ? runtimeConfig.noVncUrl : ""}
         />
 
         <TransportBar
@@ -668,6 +700,7 @@ function App() {
               >
                 <option value="rdp">RDP</option>
                 <option value="vnc">VNC</option>
+                <option value="x11">MT5 direct (local X11)</option>
               </select>
             </Field>
 
@@ -678,12 +711,18 @@ function App() {
                 onTogglePassword={() => setShowSourcePassword((visible) => !visible)}
                 onChange={(rdp) => setSourceForm({ ...sourceForm, rdp })}
               />
-            ) : (
+            ) : sourceForm.type === "vnc" ? (
               <VncSourceFields
                 form={sourceForm.vnc}
                 passwordVisible={showSourcePassword}
                 onTogglePassword={() => setShowSourcePassword((visible) => !visible)}
                 onChange={(vnc) => setSourceForm({ ...sourceForm, vnc })}
+              />
+            ) : (
+              <X11SourceFields
+                mode={sourceForm.x11.mode}
+                enabled={x11Enabled}
+                onChange={(mode) => setSourceForm({ ...sourceForm, x11: { mode } })}
               />
             )}
 
@@ -691,7 +730,13 @@ function App() {
               <button type="button" className="ghostButton" onClick={() => setModal(undefined)}>
                 Cancel
               </button>
-              <button type="submit" className="primaryButton" disabled={pending === "connect"}>
+              <button
+                type="submit"
+                className="primaryButton"
+                disabled={
+                  pending === "connect" || (sourceForm.type === "x11" && !x11Enabled)
+                }
+              >
                 {pending === "connect" ? <Loader2 className="spin" size={17} /> : <SatelliteDish size={17} />}
                 {pending === "connect" ? "Tuning Link" : `Connect ${sourceForm.type.toUpperCase()}`}
               </button>
@@ -825,7 +870,9 @@ function App() {
                   </>
                 ) : null}
                 {streamForm.musicSourceMode === "none" ? (
-                  <p className="hint">No background music.</p>
+                  <p className="hint">
+                    No background music. RDP keeps its source audio; VNC and X11 stream silence.
+                  </p>
                 ) : null}
               </div>
             </Field>
@@ -895,17 +942,26 @@ function StatusLamp({
 
 function PreviewPane({
   sourceStatus,
+  sourceType,
   streamStatus,
   noVncUrl,
 }: {
   sourceStatus: StudioState["rdp"];
+  sourceType?: SourceType;
   streamStatus: StudioState["stream"];
   noVncUrl: string;
 }) {
+  const isMirror = sourceStatus === "connected" && sourceType === "x11";
+  const previewUrl = new URL(noVncUrl, window.location.href);
+  if (isMirror) previewUrl.searchParams.set("view_only", "true");
+
   return (
-    <section className="previewDeck">
-      {sourceStatus === "connected" ? (
-        <iframe title="Remote source control" src={noVncUrl} />
+    <section className={`previewDeck ${isMirror ? "mirror" : ""}`}>
+      {sourceStatus === "connected" && noVncUrl ? (
+        <iframe
+          title={isMirror ? "View-only MT5 mirror" : "Remote source control"}
+          src={previewUrl.href}
+        />
       ) : (
         <div className="emptyPreview">
           <div className="crtFrame">
@@ -929,6 +985,11 @@ function PreviewPane({
           </ol>
         </div>
       )}
+      {isMirror ? (
+        <p className="hint mirrorNote">
+          View-only mirror. Use the Selkies desktop to control MT5.
+        </p>
+      ) : null}
       {streamStatus === "live" ? (
         <div className="liveBadge">
           <span />
@@ -1145,7 +1206,7 @@ function RdpSourceFields({
       <Field label="Host">
         <input
           name="rdpHost"
-          placeholder="192.168.0.100"
+          placeholder="rdp.example.com"
           required
           value={form.host}
           onChange={(event) => onChange({ ...form, host: event.currentTarget.value })}
@@ -1213,7 +1274,7 @@ function VncSourceFields({
       <Field label="Host">
         <input
           name="vncHost"
-          placeholder="192.168.0.50"
+          placeholder="vnc.example.com"
           required
           value={form.host}
           onChange={(event) => onChange({ ...form, host: event.currentTarget.value })}
@@ -1264,6 +1325,46 @@ function VncSourceFields({
           View only
         </label>
       </div>
+    </>
+  );
+}
+
+function X11SourceFields({
+  mode,
+  enabled,
+  onChange,
+}: {
+  mode: X11Mode;
+  enabled: boolean;
+  onChange: (mode: X11Mode) => void;
+}) {
+  return (
+    <>
+      <Field label="Capture">
+        <select
+          name="x11Mode"
+          value={mode}
+          onChange={(event) => onChange(event.currentTarget.value as X11Mode)}
+        >
+          <option value="window">MT5 window only</option>
+          <option value="desktop">Entire desktop</option>
+        </select>
+      </Field>
+      <p className="hint warning">
+        {mode === "desktop"
+          ? "Everything on the desktop is captured, including other windows, notifications and MT5 account details."
+          : "The MT5 window may show account number, balance and open positions. Hide them before you go live."}
+      </p>
+      <p className="hint">
+        The preview is a view-only mirror, letterboxed to fit. Use the Selkies desktop to
+        control MT5. Pick 720p30 or 1080p30 when you start the stream.
+      </p>
+      {enabled ? null : (
+        <p className="hint warning" role="status">
+          Local X11 capture is not configured. Set X11_SOURCE_DISPLAY and
+          X11_SOURCE_AUTHORITY on the studio container, restart it, then reload this page.
+        </p>
+      )}
     </>
   );
 }

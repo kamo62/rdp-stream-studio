@@ -139,6 +139,6 @@ export function toLastStreamSummary(
     updatedAt: record.updatedAt,
     reason: record.reason,
     canRestart: true,
-    canAutoRestart: Boolean(record.source),
+    canAutoRestart: Boolean(record.source && record.source.type !== "x11"),
   };
 }

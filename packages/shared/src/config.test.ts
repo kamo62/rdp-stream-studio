@@ -71,29 +71,35 @@ describe("shared config schemas", () => {
     });
   });
 
+  test("defaults to MT5 only and rejects client-supplied X11 connection details", () => {
+    expect(parseRemoteSourceConfig({ type: "x11" })).toEqual({ type: "x11", mode: "window" });
+    expect(() => parseRemoteSourceConfig({ type: "x11", display: ":0" })).toThrow();
+    expect(() => parseRemoteSourceConfig({ type: "x11", mode: "other" })).toThrow();
+  });
+
   test("strips a URL scheme and path from a pasted source host", () => {
     expect(
       parseRemoteSourceConfig({
         type: "vnc",
-        host: "http://192.168.0.100/",
+        host: "http://192.0.2.10/",
         port: 15901,
-      }).host,
-    ).toBe("192.168.0.100");
+      }),
+    ).toMatchObject({ host: "192.0.2.10" });
 
     expect(
       parseRemoteSourceConfig({
         host: "https://desktop.example.com/path?x=1",
         username: "demo",
         password: "password",
-      }).host,
-    ).toBe("desktop.example.com");
+      }),
+    ).toMatchObject({ host: "desktop.example.com" });
   });
 
   test("rejects a source host that includes a port", () => {
     expect(() =>
       parseRemoteSourceConfig({
         type: "vnc",
-        host: "192.168.0.100:5901",
+        host: "192.0.2.10:5901",
       }),
     ).toThrow("port");
   });
@@ -103,8 +109,8 @@ describe("shared config schemas", () => {
       parseRemoteSourceConfig({
         type: "vnc",
         host: "fe80::1",
-      }).host,
-    ).toBe("fe80::1");
+      }),
+    ).toMatchObject({ host: "fe80::1" });
   });
 
   test("builds a masked stream destination for logs", () => {

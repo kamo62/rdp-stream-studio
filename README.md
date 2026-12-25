@@ -36,10 +36,10 @@ control locally.
 ## Current Features
 
 - Browser-based "Transmission Deck" UI.
-- Configurable RDP or VNC source connection flow.
+- RDP, VNC and local MT5 (X11) sources.
 - Embedded noVNC remote-control preview.
 - RTMP/RTMPS stream setup for YouTube, Twitch, or a custom endpoint.
-- Fixed 1080p30 streaming profile by default.
+- 1080p30 and 720p30 profiles.
 - Optional background music upload or YouTube music URL.
 - PulseAudio routing inside the container.
 - Redacted logs for RDP passwords and stream keys.
@@ -86,26 +86,14 @@ Build and run the Docker image:
 
 ```bash
 docker build -t rdp-stream-studio .
-docker run --rm -p 3000:3000 -p 6080:6080 rdp-stream-studio
+docker run --rm -p 127.0.0.1:3000:3000 rdp-stream-studio
 ```
 
-Open:
-
-- Web UI: `http://localhost:3000`
-- noVNC directly: `http://localhost:6080/vnc.html`
-
-If you map noVNC to a different host port, set `PUBLIC_NOVNC_URL` so the
-embedded iframe points at the correct public URL:
-
-```bash
-docker run --rm \
-  -p 3001:3000 \
-  -p 6081:6080 \
-  -e PUBLIC_NOVNC_URL="http://localhost:6081/vnc.html?autoconnect=1&resize=scale&path=websockify" \
-  rdp-stream-studio
-```
-
-Then open `http://localhost:3001`.
+Open http://127.0.0.1:3000. The UI, API, preview at `/preview/vnc.html` and
+WebSocket at `/preview/websockify` share one port. nginx forwards requests
+inside the container. Keep the internal VNC and websockify ports private.
+When upgrading from the two-port setup, remove the old 6080 mapping and
+unset `PUBLIC_NOVNC_URL` to use the integrated preview.
 
 noVNC is proxied through websockify with heartbeat pings enabled by default so
 long-running browser control sessions are less likely to be dropped by idle
@@ -113,6 +101,98 @@ network intermediaries:
 
 ```text
 WEBSOCKIFY_HEARTBEAT_SECONDS=30
+```
+
+## Stream MT5 from a local Selkies desktop
+
+On a Linux Docker host with overlay2, a running desktop on display `:1` and
+a persistent `/config` mount, run these commands from the repository root.
+Copy the example once and edit `MT5_CONTAINER` to match the running desktop.
+
+```bash
+docker build -t rdp-stream-studio:local .
+cp -n .env.example .env
+# Edit .env before starting the launcher
+./docker/run-local-x11.sh
+```
+
+The launcher reads literal KEY=value lines without shell expansion or quotes.
+Exported variables override the file. Positional container and image names
+override both. Use `X11_SOURCE_DISPLAY` and `X11_AUTHORITY_PATH` for a different
+display and cookie path relative to /config. `STUDIO_DATA` names a persistent
+Docker volume. Use a separate volume per instance. Optional `STUDIO_CPUS` and
+`STUDIO_MEMORY` set Docker limits, for example 2 and 640m. A memory limit
+also disables swap for Studio. Leave both blank for Docker defaults.
+
+### Access options
+
+- **Local**. Keep `BIND_ADDRESS=127.0.0.1` and `STUDIO_PORT=3000`. For a remote
+  server run `ssh -N -L 3000:127.0.0.1:3000 user@host`, then open http://127.0.0.1:3000.
+- **Trusted LAN**. Bind to the host's private interface and restrict access
+  to trusted devices. Anyone who can reach Studio can control it. Prefer an
+  authenticated HTTPS proxy even on a shared LAN.
+- **Traefik**. With Traefik on the host network, keep the loopback defaults.
+  Add the following to the file provider, substituting your hostname,
+  entry point and existing authentication middleware. Configure DNS and TLS
+  for your domain. Allow WebSocket upgrades and preserve the Host header.
+  The router covers the entire hostname, including the preview and API.
+
+```yaml
+http:
+  routers:
+    stream:
+      rule: Host(`stream.example.com`)
+      entryPoints: [websecure]
+      tls: {}
+      middlewares: [your-auth]
+      service: stream
+  services:
+    stream:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+```
+
+For bridge-networked Traefik, use a shared private Docker network and the
+Studio container name instead of the proxy's loopback. Leave `PREVIEW_PORT`
+empty. If set, it publishes a second alias for the **whole** Studio gateway,
+which needs the same protection. Only set `PUBLIC_NOVNC_URL` for an independently
+protected preview. Studio itself has no login.
+
+The X socket and Xauthority file are mounted read-only, but the cookie grants
+broad access to the desktop. Only run a trusted Studio image. Restart the
+launcher if the desktop replaces its socket or cookie. The launcher disables
+automatic broadcast restart. Review the preview before starting a broadcast.
+
+### Using the preview
+
+1. Choose **Start Source → MT5 direct (local X11)**. Leave window mode selected
+   and keep exactly one visible main window with WM_CLASS `terminal64.exe`.
+2. Check the preview for account numbers, balances and trades. Other windows
+   and separate dialogs are excluded. Minimise or close MT5 and the stream
+   stops. Preview the same mode again before restarting. Desktop mode includes
+   everything on screen, including unrelated apps and notifications.
+3. Use Selkies for control. Studio mirrors changed areas to its own fixed
+   canvas, preserving aspect ratio with black bars. The browser preview uses
+   noVNC locally. Hidden tabs pause X11 preview and status polling while the encoder continues. The MT5 desktop needs no VNC service or open browser tab.
+4. Start with **720p30** on shared CPUs. Select **1080p30** for extra detail
+   if the source has sufficient resolution and the server has headroom.
+   X11 audio defaults to silence. Check any saved music selection before going live.
+
+For other deployments mount the X socket at `/tmp/.X11-unix/X1`, set
+`X11_SOURCE_DISPLAY=:1` and point `X11_SOURCE_AUTHORITY` at the mounted
+cookie file. Match the desktop hostname for local Xauthority entries.
+Keep the Studio display separate (default `:99`). Without these settings
+X11 is disabled.
+
+Run the isolated test after building. It creates a synthetic desktop and a
+loopback RTMP receiver, with external networking disabled.
+
+```bash
+docker run --rm -i --network none -e X11_SOURCE_DISPLAY=:1 \
+  -e X11_SOURCE_AUTHORITY=/tmp/test-auth -e RDP_WIDTH=1280 -e RDP_HEIGHT=720 \
+  --entrypoint bash rdp-stream-studio:local \
+  -c '/entrypoint.sh >/tmp/start.log 2>&1 & python3 -u -' < docker/test-x11.py
 ```
 
 ## Streaming Defaults
@@ -134,7 +214,7 @@ ffmpeg, rather than cropping the desktop.
 ## Background Music
 
 The stream modal can use no music, an uploaded audio file, or a YouTube music
-video URL. The default URL is the Lofi Girl 3-hour jazz lofi mix:
+video URL. New forms start with music off. The suggested URL is the Lofi Girl 3-hour jazz lofi mix:
 
 ```text
 https://www.youtube.com/watch?v=CBSlu_VMS9U
@@ -206,8 +286,8 @@ The app can prefill source fields from environment variables. Passwords are not
 prefilled through runtime config.
 
 ```text
-RDP_DEFAULT_HOST=192.168.0.100
-RDP_DEFAULT_PORT=13389
+RDP_DEFAULT_HOST=rdp.example.com
+RDP_DEFAULT_PORT=3389
 RDP_DEFAULT_DOMAIN=
 RDP_DEFAULT_USERNAME=
 RDP_DEFAULT_WIDTH=1920
@@ -240,7 +320,7 @@ use.
 ## Roadmap Ideas
 
 - Saved source profiles.
-- Stream quality presets beyond the default 1080p30 profile.
+- Additional stream profiles beyond 720p30 and 1080p30.
 - Hardware encoder support where available.
 - Authentication for shared deployments.
 - More robust audio mixing controls.
