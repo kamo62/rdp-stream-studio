@@ -1,14 +1,14 @@
 # RDP Stream Studio
 
 RDP Stream Studio is a Docker-hosted broadcast control surface for streaming a
-remote Windows desktop without running OBS, ffmpeg, or a full livestream encoder
-on that Windows machine.
+remote desktop without running OBS, ffmpeg, or a full livestream encoder on that
+remote machine.
 
 The original use case is cost-aware livestreaming from an Azure VM:
 
 ```text
 Azure VM screen
-  -> lightweight RDP session
+  -> lightweight RDP or VNC session
   -> local Docker container
   -> ffmpeg livestream upload to YouTube, Twitch, or any RTMP endpoint
 ```
@@ -24,7 +24,7 @@ egress costs and makes stream tuning harder to control.
 
 RDP Stream Studio keeps the heavy streaming work outside the VM:
 
-- connect to a Windows VM over RDP;
+- connect to a remote desktop over RDP or raw VNC;
 - view and control that session through an embedded noVNC browser surface;
 - capture the same virtual display inside the container;
 - stream the captured display to YouTube, Twitch, or another RTMP/RTMPS target.
@@ -36,15 +36,15 @@ control locally.
 ## Current Features
 
 - Browser-based "Transmission Deck" UI.
-- Modal RDP connection flow.
+- RDP, VNC and local MT5 (X11) sources.
 - Embedded noVNC remote-control preview.
 - RTMP/RTMPS stream setup for YouTube, Twitch, or a custom endpoint.
-- Fixed 1080p30 streaming profile by default.
+- 1080p30 and 720p30 profiles.
 - Optional background music upload or YouTube music URL.
 - PulseAudio routing inside the container.
 - Redacted logs for RDP passwords and stream keys.
 - Bottom log drawer with copy and UI-only clear controls.
-- Docker runtime with FreeRDP, Xvfb, x11vnc, noVNC, PulseAudio, and ffmpeg.
+- Docker runtime with FreeRDP, TigerVNC, Xvfb, x11vnc, noVNC, PulseAudio, and ffmpeg.
 
 ## Architecture
 
@@ -62,9 +62,11 @@ docker
   Container entrypoint for Xvfb, PulseAudio, noVNC, x11vnc, and the Bun server
 ```
 
-At runtime, the server supervises two main processes:
+At runtime, the server supervises two main process groups:
 
 - `xfreerdp3` connects to the Windows VM and renders into the virtual X display.
+- `xtigervncviewer` can alternatively connect to a raw VNC server and render
+  into the same virtual X display.
 - `ffmpeg` captures that virtual display and PulseAudio monitor source, then
   pushes the encoded stream to the configured RTMP endpoint.
 
@@ -84,26 +86,14 @@ Build and run the Docker image:
 
 ```bash
 docker build -t rdp-stream-studio .
-docker run --rm -p 3000:3000 -p 6080:6080 rdp-stream-studio
+docker run --rm -p 127.0.0.1:3000:3000 rdp-stream-studio
 ```
 
-Open:
-
-- Web UI: `http://localhost:3000`
-- noVNC directly: `http://localhost:6080/vnc.html`
-
-If you map noVNC to a different host port, set `PUBLIC_NOVNC_URL` so the
-embedded iframe points at the correct public URL:
-
-```bash
-docker run --rm \
-  -p 3001:3000 \
-  -p 6081:6080 \
-  -e PUBLIC_NOVNC_URL="http://localhost:6081/vnc.html?autoconnect=1&resize=scale&path=websockify" \
-  rdp-stream-studio
-```
-
-Then open `http://localhost:3001`.
+Open http://127.0.0.1:3000. The UI, API, preview at `/preview/vnc.html` and
+WebSocket at `/preview/websockify` share one port. nginx forwards requests
+inside the container. Keep the internal VNC and websockify ports private.
+When upgrading from the two-port setup, remove the old 6080 mapping and
+unset `PUBLIC_NOVNC_URL` to use the integrated preview.
 
 noVNC is proxied through websockify with heartbeat pings enabled by default so
 long-running browser control sessions are less likely to be dropped by idle
@@ -111,6 +101,98 @@ network intermediaries:
 
 ```text
 WEBSOCKIFY_HEARTBEAT_SECONDS=30
+```
+
+## Stream MT5 from a local Selkies desktop
+
+On a Linux Docker host with overlay2, a running desktop on display `:1` and
+a persistent `/config` mount, run these commands from the repository root.
+Copy the example once and edit `MT5_CONTAINER` to match the running desktop.
+
+```bash
+docker build -t rdp-stream-studio:local .
+cp -n .env.example .env
+# Edit .env before starting the launcher
+./docker/run-local-x11.sh
+```
+
+The launcher reads literal KEY=value lines without shell expansion or quotes.
+Exported variables override the file. Positional container and image names
+override both. Use `X11_SOURCE_DISPLAY` and `X11_AUTHORITY_PATH` for a different
+display and cookie path relative to /config. `STUDIO_DATA` names a persistent
+Docker volume. Use a separate volume per instance. Optional `STUDIO_CPUS` and
+`STUDIO_MEMORY` set Docker limits, for example 2 and 640m. A memory limit
+also disables swap for Studio. Leave both blank for Docker defaults.
+
+### Access options
+
+- **Local**. Keep `BIND_ADDRESS=127.0.0.1` and `STUDIO_PORT=3000`. For a remote
+  server run `ssh -N -L 3000:127.0.0.1:3000 user@host`, then open http://127.0.0.1:3000.
+- **Trusted LAN**. Bind to the host's private interface and restrict access
+  to trusted devices. Anyone who can reach Studio can control it. Prefer an
+  authenticated HTTPS proxy even on a shared LAN.
+- **Traefik**. With Traefik on the host network, keep the loopback defaults.
+  Add the following to the file provider, substituting your hostname,
+  entry point and existing authentication middleware. Configure DNS and TLS
+  for your domain. Allow WebSocket upgrades and preserve the Host header.
+  The router covers the entire hostname, including the preview and API.
+
+```yaml
+http:
+  routers:
+    stream:
+      rule: Host(`stream.example.com`)
+      entryPoints: [websecure]
+      tls: {}
+      middlewares: [your-auth]
+      service: stream
+  services:
+    stream:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+```
+
+For bridge-networked Traefik, use a shared private Docker network and the
+Studio container name instead of the proxy's loopback. Leave `PREVIEW_PORT`
+empty. If set, it publishes a second alias for the **whole** Studio gateway,
+which needs the same protection. Only set `PUBLIC_NOVNC_URL` for an independently
+protected preview. Studio itself has no login.
+
+The X socket and Xauthority file are mounted read-only, but the cookie grants
+broad access to the desktop. Only run a trusted Studio image. Restart the
+launcher if the desktop replaces its socket or cookie. The launcher disables
+automatic broadcast restart. Review the preview before starting a broadcast.
+
+### Using the preview
+
+1. Choose **Start Source → MT5 direct (local X11)**. Leave window mode selected
+   and keep exactly one visible main window with WM_CLASS `terminal64.exe`.
+2. Check the preview for account numbers, balances and trades. Other windows
+   and separate dialogs are excluded. Minimise or close MT5 and the stream
+   stops. Preview the same mode again before restarting. Desktop mode includes
+   everything on screen, including unrelated apps and notifications.
+3. Use Selkies for control. Studio mirrors changed areas to its own fixed
+   canvas, preserving aspect ratio with black bars. The browser preview uses
+   noVNC locally. Hidden tabs pause X11 preview and status polling while the encoder continues. The MT5 desktop needs no VNC service or open browser tab.
+4. Start with **720p30** on shared CPUs. Select **1080p30** for extra detail
+   if the source has sufficient resolution and the server has headroom.
+   X11 audio defaults to silence. Check any saved music selection before going live.
+
+For other deployments mount the X socket at `/tmp/.X11-unix/X1`, set
+`X11_SOURCE_DISPLAY=:1` and point `X11_SOURCE_AUTHORITY` at the mounted
+cookie file. Match the desktop hostname for local Xauthority entries.
+Keep the Studio display separate (default `:99`). Without these settings
+X11 is disabled.
+
+Run the isolated test after building. It creates a synthetic desktop and a
+loopback RTMP receiver, with external networking disabled.
+
+```bash
+docker run --rm -i --network none -e X11_SOURCE_DISPLAY=:1 \
+  -e X11_SOURCE_AUTHORITY=/tmp/test-auth -e RDP_WIDTH=1280 -e RDP_HEIGHT=720 \
+  --entrypoint bash rdp-stream-studio:local \
+  -c '/entrypoint.sh >/tmp/start.log 2>&1 & python3 -u -' < docker/test-x11.py
 ```
 
 ## Streaming Defaults
@@ -132,7 +214,7 @@ ffmpeg, rather than cropping the desktop.
 ## Background Music
 
 The stream modal can use no music, an uploaded audio file, or a YouTube music
-video URL. The default URL is the Lofi Girl 3-hour jazz lofi mix:
+video URL. New forms start with music off. The suggested URL is the Lofi Girl 3-hour jazz lofi mix:
 
 ```text
 https://www.youtube.com/watch?v=CBSlu_VMS9U
@@ -156,7 +238,7 @@ Music provided by Lofi Girl: https://www.youtube.com/@LofiGirl
 
 In the app:
 
-1. Click `Start RDP` and enter the Windows VM RDP details.
+1. Click `Start Source`, choose `RDP`, and enter the Windows VM RDP details.
 2. Wait for the noVNC preview to show the remote desktop.
 3. Click `Start Stream`.
 4. Choose `YouTube`.
@@ -194,9 +276,33 @@ AUTO_RESTART_STABLE_AFTER_MS=60000
 ```
 
 The recovery file is written with `0600` permissions because it contains the
-private stream key and RDP password needed for automatic restart. Keep
+private stream key and source password needed for automatic restart. Keep
 `MUSIC_UPLOAD_DIR` on trusted storage and do not commit or share
 `last-stream.json`.
+
+## Source Defaults
+
+The app can prefill source fields from environment variables. Passwords are not
+prefilled through runtime config.
+
+```text
+RDP_DEFAULT_HOST=rdp.example.com
+RDP_DEFAULT_PORT=3389
+RDP_DEFAULT_DOMAIN=
+RDP_DEFAULT_USERNAME=
+RDP_DEFAULT_WIDTH=1920
+RDP_DEFAULT_HEIGHT=1080
+
+VNC_DEFAULT_HOST=
+VNC_DEFAULT_PORT=5900
+VNC_DEFAULT_WIDTH=1920
+VNC_DEFAULT_HEIGHT=1080
+VNC_DEFAULT_SHARED=true
+VNC_DEFAULT_VIEW_ONLY=false
+```
+
+VNC source mode expects a raw VNC/RFB endpoint such as `host:5900`. A noVNC web
+URL, including this app's own browser preview URL, is not a raw VNC source.
 
 ## Security Notes
 
@@ -205,16 +311,16 @@ use.
 
 - Do not expose the container directly to the public internet.
 - Put authentication and TLS in front of it before any shared deployment.
-- RDP passwords and stream keys are redacted in logs, but they are still handled
+- RDP/VNC passwords and stream keys are redacted in logs, but they are still handled
   by the running process in memory.
-- The stream recovery file stores the last stream key and RDP password on disk
+- The stream recovery file stores the last stream key and source password on disk
   so interrupted streams can be restarted automatically.
 - Treat stream keys like passwords and rotate them if they are exposed.
 
 ## Roadmap Ideas
 
-- Saved RDP profiles.
-- Stream quality presets beyond the default 1080p30 profile.
+- Saved source profiles.
+- Additional stream profiles beyond 720p30 and 1080p30.
 - Hardware encoder support where available.
 - Authentication for shared deployments.
 - More robust audio mixing controls.

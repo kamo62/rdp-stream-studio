@@ -2,12 +2,17 @@ import {
   buildStreamDestination,
   type RdpConfig,
   type StreamConfig,
+  type VncConfig,
 } from "@rdp-stream-studio/shared";
+
+export type FfmpegAudioMode = "pulse" | "music-or-silence";
 
 export type FfmpegCommandInput = {
   display: string;
   pulseSource: string;
+  audioMode?: FfmpegAudioMode;
   musicInput?: FfmpegMusicInput;
+  mirror?: boolean;
   captureResolution?: StreamConfig["resolution"];
   stream: StreamConfig;
 };
@@ -17,6 +22,11 @@ export type FfmpegMusicInput = {
   loop: boolean;
   remote?: boolean;
   volume: number;
+};
+
+export type TigerVncCommandOptions = {
+  display: string;
+  passwordFile?: string;
 };
 
 export function buildFreeRdpArgs(config: RdpConfig): string[] {
@@ -42,6 +52,23 @@ export function buildFreeRdpArgs(config: RdpConfig): string[] {
   return args;
 }
 
+export function buildTigerVncArgs(
+  config: VncConfig,
+  options: TigerVncCommandOptions,
+): string[] {
+  return [
+    "-display",
+    options.display,
+    "-FullScreen=1",
+    `-Shared=${config.shared ? 1 : 0}`,
+    `-ViewOnly=${config.viewOnly ? 1 : 0}`,
+    "-DesktopSize",
+    `${config.width}x${config.height}`,
+    ...(options.passwordFile ? ["-PasswordFile", options.passwordFile] : []),
+    `${config.host}::${config.port}`,
+  ];
+}
+
 export function buildMusicInputArgs(musicInput?: FfmpegMusicInput): string[] {
   if (!musicInput) {
     return [];
@@ -59,6 +86,7 @@ export function buildMusicInputArgs(musicInput?: FfmpegMusicInput): string[] {
 
 export function buildFfmpegArgs(input: FfmpegCommandInput): string[] {
   const { stream } = input;
+  const audioMode = input.audioMode ?? "pulse";
   const gopFrames = stream.fps * stream.keyframeSeconds;
   const captureResolution = input.captureResolution ?? stream.resolution;
   const shouldScale =
@@ -71,34 +99,24 @@ export function buildFfmpegArgs(input: FfmpegCommandInput): string[] {
     "-f",
     "x11grab",
     "-draw_mouse",
-    "1",
-    "-r",
+    input.mirror ? "0" : "1",
+    "-framerate",
     String(stream.fps),
     "-video_size",
     `${captureResolution.width}x${captureResolution.height}`,
     "-i",
     input.display,
-    "-f",
-    "pulse",
-    "-i",
-    input.pulseSource,
-    ...buildMusicInputArgs(input.musicInput),
+    ...buildAudioInputArgs(input, audioMode),
   ];
 
-  const audioArgs = input.musicInput
-    ? [
-        "-filter_complex",
-        `[2:a]volume=${input.musicInput.volume}[music];[1:a][music]amix=inputs=2:duration=first:dropout_transition=2[aout]`,
-        "-map",
-        "0:v",
-        "-map",
-        "[aout]",
-      ]
-    : ["-map", "0:v", "-map", "1:a"];
+  const audioArgs = buildAudioMapArgs(input.musicInput, audioMode);
 
   return [
     ...baseArgs,
     ...audioArgs,
+    "-r",
+    String(stream.fps),
+    ...(input.mirror ? ["-filter_threads", "2", "-threads:v", "3"] : []),
     "-c:v",
     "libx264",
     "-preset",
@@ -135,4 +153,59 @@ export function buildFfmpegArgs(input: FfmpegCommandInput): string[] {
     "flv",
     buildStreamDestination(stream),
   ];
+}
+
+function buildAudioInputArgs(
+  input: FfmpegCommandInput,
+  audioMode: FfmpegAudioMode,
+): string[] {
+  if (audioMode === "pulse") {
+    return [
+      "-f",
+      "pulse",
+      "-i",
+      input.pulseSource,
+      ...buildMusicInputArgs(input.musicInput),
+    ];
+  }
+
+  if (input.musicInput) {
+    return buildMusicInputArgs(input.musicInput);
+  }
+
+  return [
+    "-f",
+    "lavfi",
+    "-i",
+    "anullsrc=channel_layout=stereo:sample_rate=44100",
+  ];
+}
+
+function buildAudioMapArgs(
+  musicInput: FfmpegMusicInput | undefined,
+  audioMode: FfmpegAudioMode,
+): string[] {
+  if (audioMode === "pulse") {
+    return musicInput
+      ? [
+          "-filter_complex",
+          `[2:a]volume=${musicInput.volume}[music];[1:a][music]amix=inputs=2:duration=first:dropout_transition=2[aout]`,
+          "-map",
+          "0:v",
+          "-map",
+          "[aout]",
+        ]
+      : ["-map", "0:v", "-map", "1:a"];
+  }
+
+  return musicInput
+    ? [
+        "-filter_complex",
+        `[1:a]volume=${musicInput.volume}[aout]`,
+        "-map",
+        "0:v",
+        "-map",
+        "[aout]",
+      ]
+    : ["-map", "0:v", "-map", "1:a"];
 }

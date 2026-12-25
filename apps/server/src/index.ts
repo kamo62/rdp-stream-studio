@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { StudioProcessManager } from "./process-manager";
+import { StudioProcessManager, isX11Enabled } from "./process-manager";
 
 const port = Number(process.env.PORT ?? 3000);
 const uploadDir = process.env.MUSIC_UPLOAD_DIR ?? "/tmp/rdp-stream-studio";
@@ -12,7 +12,7 @@ const publicNoVncUrl = process.env.PUBLIC_NOVNC_URL;
 function jsonResponse(data: unknown, status = 200): Response {
   return Response.json(data, {
     status,
-    headers: { "Access-Control-Allow-Origin": "*" },
+    headers: { "Cache-Control": "no-store" },
   });
 }
 
@@ -80,26 +80,73 @@ async function staticResponse(pathname: string): Promise<Response> {
   );
 }
 
-function runtimeConfig(request: Request): { noVncUrl: string } {
-  if (publicNoVncUrl) {
-    return { noVncUrl: publicNoVncUrl };
-  }
+function readDefaultNumber(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
-  const url = new URL(request.url);
+function runtimeConfig(): {
+  x11Enabled: boolean;
+  noVncUrl: string;
+  sourceDefaults: {
+    rdp: {
+      host: string;
+      port: number;
+      domain: string;
+      username: string;
+      width: number;
+      height: number;
+    };
+    vnc: {
+      host: string;
+      port: number;
+      width: number;
+      height: number;
+      shared: boolean;
+      viewOnly: boolean;
+    };
+  };
+} {
+  const sourceDefaults = {
+    rdp: {
+      host: process.env.RDP_DEFAULT_HOST ?? "",
+      port: readDefaultNumber("RDP_DEFAULT_PORT", 3389),
+      domain: process.env.RDP_DEFAULT_DOMAIN ?? "",
+      username: process.env.RDP_DEFAULT_USERNAME ?? "",
+      width: readDefaultNumber("RDP_DEFAULT_WIDTH", 1920),
+      height: readDefaultNumber("RDP_DEFAULT_HEIGHT", 1080),
+    },
+    vnc: {
+      host: process.env.VNC_DEFAULT_HOST ?? "",
+      port: readDefaultNumber("VNC_DEFAULT_PORT", 5900),
+      width: readDefaultNumber("VNC_DEFAULT_WIDTH", 1920),
+      height: readDefaultNumber("VNC_DEFAULT_HEIGHT", 1080),
+      shared: process.env.VNC_DEFAULT_SHARED !== "false",
+      viewOnly: process.env.VNC_DEFAULT_VIEW_ONLY === "true",
+    },
+  };
+
   return {
-    noVncUrl: `${url.protocol}//${url.hostname}:6080/vnc.html?autoconnect=1&resize=scale&path=websockify`,
+    x11Enabled: isX11Enabled(),
+    noVncUrl: publicNoVncUrl || "/preview/vnc.html?autoconnect=1&resize=scale&path=/preview/websockify",
+    sourceDefaults,
   };
 }
 
 const server = Bun.serve({
   port,
+  hostname: process.env.STUDIO_LISTEN_HOST,
   async fetch(request) {
     const url = new URL(request.url);
+
+    const origin = request.headers.get("origin");
+    if (origin && URL.parse(origin)?.host !== url.host) {
+      return new Response("Cross-origin studio access disabled", { status: 403 });
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, {
         headers: {
-          "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
           "Access-Control-Allow-Headers": "content-type",
         },
@@ -108,11 +155,11 @@ const server = Bun.serve({
 
     try {
       if (url.pathname === "/api/status" && request.method === "GET") {
-        return jsonResponse(manager.getState());
+        return jsonResponse(manager.getState(url.searchParams.get("logs") !== "latest"));
       }
 
       if (url.pathname === "/api/runtime-config" && request.method === "GET") {
-        return jsonResponse(runtimeConfig(request));
+        return jsonResponse(runtimeConfig());
       }
 
       if (url.pathname === "/api/sessions/connect" && request.method === "POST") {
